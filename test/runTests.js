@@ -4470,6 +4470,18 @@ async function runTestSuite() {
   });
   assert(matchCount === 1, "Database strictly contains exactly 1 record for unique clientRef");
 
+  // The Ledger list (GET /expenses/all) carries each row's clientRef, so an app whose save timed out
+  // but arrived can see it is already saved and drop its queued copy
+  const s31Ledger = await request({
+    hostname: "localhost",
+    port: 8000,
+    path: "/api/expenses/all?from=2026-04-01&to=2026-04-30",
+    method: "GET",
+    headers: authHeaders,
+  });
+  const ledgerRow = (s31Ledger.body.rows || []).find((r) => r.id === expId1);
+  assert(ledgerRow && ledgerRow.clientRef === testClientRef1, "GET /expenses/all returns the row's clientRef");
+
   // 3. First paycheque submission with clientRef
   const payRes1 = await request(
     {
