@@ -246,6 +246,8 @@ const loadLedgerRows = async (where = {}) => {
     taxApplied: Boolean(t.taxApplied),
     // Imported from a bank CSV and not yet confirmed in the "Review new" inbox
     needsReview: Boolean(t.needsReview),
+    // The id an app gave the row when it saved it, so an app with that save still queued sees it already arrived
+    clientRef: t.clientRef || null,
     notes: t.notes || null,
     tags: tagsOf(t),
     fromAccountId: t.fromAccountId || null,
