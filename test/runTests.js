@@ -11129,6 +11129,57 @@ async function runTestSuite() {
     `Deleting lowers both by 250 and restoring brings it back (got ${s78Moved(s78WithExpense, s78AfterDel)})`
   );
 
+  // An advance a sync already covers: no edit, delete or restore moves a balance (D: before both syncs)
+  const s78Put = (id, body) => s78Call("PUT", `/expenses/${id}`, body);
+  const s78H0 = await s78Bal();
+  await s78Put(s78D.body.id, { amount: 75 });
+  const s78HEdit = s78Moved(s78H0, await s78Bal());
+  await s78Call("DELETE", `/expenses/${s78D.body.id}`);
+  const s78HDel = s78Moved(s78H0, await s78Bal());
+  await s78Call("POST", "/expenses/restore", { ids: [s78D.body.id] });
+  assert(
+    s78HEdit === "0/0" && s78HDel === "0/0" && s78Moved(s78H0, await s78Bal()) === "0/0",
+    `Editing, deleting and restoring an advance both syncs cover moves nothing (got ${s78HEdit}, ${s78HDel}, ${s78Moved(s78H0, await s78Bal())})`
+  );
+  await s78Put(s78C.body.id, { amount: 45 });
+  const s78HalfEdit = s78Moved(s78H0, await s78Bal());
+  await s78Put(s78C.body.id, { amount: 40 });
+  assert(s78HalfEdit === "5/0", `One only the card's sync covers: an edit moves Checking alone (got ${s78HalfEdit})`);
+  await s78Put(s78D.body.id, { due_date: s78Today });
+  const s78Out = s78Moved(s78H0, await s78Bal());
+  await s78Put(s78D.body.id, { due_date: s78Day(-20), amount: 30 });
+  assert(
+    s78Out === "75/75" && s78Moved(s78H0, await s78Bal()) === "0/0",
+    `Moving its date past the syncs counts it, and moving it back takes it off (got ${s78Out}, ${s78Moved(s78H0, await s78Bal())})`
+  );
+  // Synced, then an advance the same day: it counts, and still does when it is edited
+  await Setting.upsert({ key: s78CardKey, value: s78Today });
+  await s78Put(s78A.body.id, { amount: 260 });
+  const s78SameDay = s78Moved(s78H0, await s78Bal());
+  await s78Put(s78A.body.id, { amount: 250 });
+  await Setting.upsert({ key: s78CardKey, value: s78Day(-3) });
+  assert(s78SameDay === "10/10", `An advance added the day of the sync still counts when edited (got ${s78SameDay})`);
+
+  // A card -> Checking transfer from before cash advances never moved the card; a notes edit must not either
+  const s78Older = await Transaction.create({
+    title: "Suite78 Older Transfer", amount: 200, date: s78Today, type: "TRANSFER", category: "Transfer", isCleared: true,
+    balanceApplied: false, fromAccountId: s78Card.id, toAccountId: s78Checking.id,
+  });
+  const s78O0 = await s78Bal();
+  const s78Note = await s78Put(s78Older.id, { notes: "just a note" });
+  const s78OEdit = s78Moved(s78O0, await s78Bal());
+  assert(s78Note.status === 200 && s78OEdit === "0/0", `Editing an older transfer's notes moves nothing (got ${s78Note.status}, ${s78OEdit})`);
+  await s78Older.destroy({ force: true });
+
+  // A clientRef another transaction holds isn't a saved advance
+  const s78OtherRef = require("crypto").randomUUID();
+  await s78Expense.update({ clientRef: s78OtherRef });
+  const s78Clash = await s78Advance({ amount: 500, clientRef: s78OtherRef });
+  assert(
+    s78Clash.status === 409 && !/clientRef/i.test(s78Clash.body.error) && s78Moved(s78H0, await s78Bal()) === "0/0",
+    `A clientRef used by another transaction is refused, not reported as saved (got ${s78Clash.status} ${s78Clash.body?.error})`
+  );
+
   // Card statement and Sync with statement count it as a new charge
   const s78Dom = Number(s78Day(-1).slice(8));
   const s78CardRow = await Account.findByPk(s78Card.id);
