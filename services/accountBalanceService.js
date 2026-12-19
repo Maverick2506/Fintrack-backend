@@ -8,6 +8,9 @@ const getTodayString = () =>
     timeZone: TIMEZONE,
   });
 
+// Money borrowed on a credit card and put into Checking
+const isAdvance = (fromAcc, toAcc) => fromAcc?.type === "CREDIT_CARD" && toAcc?.type === "CHECKING";
+
 // Apply or reverse balance effect of a cleared transaction on linked non-checking accounts
 const adjustAccountForTransaction = async (
   trx,
@@ -82,6 +85,7 @@ const adjustAccountForTransaction = async (
     //    Only the archive, final-payment and adjust-to-$0 flows (accountArchiveService) create these rows.
     //    A TRANSFER out of a card or debt to no account is a statement-sync Adjustment that raises
     //    what is owed (reconcileService); it is not spending.
+    //    A TRANSFER from a card into Checking is a cash advance (cashAdvanceService): the card owes more.
     if (trx.type === "TRANSFER" && trx.fromAccountId) {
       const fromAcc = await Account.findByPk(trx.fromAccountId, { transaction: dbTx });
       if (fromAcc && fromAcc.type === "SAVINGS_GOAL") {
@@ -93,8 +97,8 @@ const adjustAccountForTransaction = async (
         applied = true;
       } else if (
         fromAcc &&
-        !trx.toAccountId &&
-        (fromAcc.type === "CREDIT_CARD" || fromAcc.type === "DEBT")
+        ((!trx.toAccountId && (fromAcc.type === "CREDIT_CARD" || fromAcc.type === "DEBT")) ||
+          isAdvance(fromAcc, toAcc))
       ) {
         await Account.increment("initialBalance", {
           by: amount,
@@ -155,8 +159,8 @@ const adjustAccountForTransaction = async (
         });
       } else if (
         fromAcc &&
-        !trx.toAccountId &&
-        (fromAcc.type === "CREDIT_CARD" || fromAcc.type === "DEBT")
+        ((!trx.toAccountId && (fromAcc.type === "CREDIT_CARD" || fromAcc.type === "DEBT")) ||
+          isAdvance(fromAcc, toAcc))
       ) {
         await Account.increment("initialBalance", {
           by: -amount,

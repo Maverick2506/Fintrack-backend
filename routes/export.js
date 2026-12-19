@@ -8,7 +8,7 @@ const authMiddleware = require("../middleware/authMiddleware");
 const { getPaychequeProjection } = require("../services/projectionService");
 const { getForecast } = require("../services/forecastService");
 const { normalizePayeeTitle } = require("../utils/payeeNormalizer");
-const { EXPENSE_CATEGORIES } = require("../constants/categories");
+const { EXPENSE_CATEGORIES, CASH_ADVANCE_CATEGORY } = require("../constants/categories");
 const { usesArchivedAccount } = require("../services/accountArchiveService");
 const { feedLimiter } = require("../middleware/rateLimit");
 const { tagsOf } = require("../utils/transactionTags");
@@ -246,8 +246,8 @@ const getFinancialData = async () => {
           type: { [Op.in]: ["EXPENSE", "TRANSFER"] },
           isCleared: true,
           date: { [Op.gt]: historyStart, [Op.lte]: todayStr },
-          // Balance adjustments (statement sync, adjust to $0) are not money paid to anyone
-          [Op.or]: [{ category: null }, { category: { [Op.ne]: "Adjustment" } }],
+          // Balance adjustments (statement sync, adjust to $0) and cash advances are not money paid to anyone
+          [Op.or]: [{ category: null }, { category: { [Op.notIn]: ["Adjustment", CASH_ADVANCE_CATEGORY] } }],
         },
         // Only the columns PAYEES and MONTHLY_CATEGORIES use; this runs on every hourly refresh
         attributes: ["title", "amount", "date", "type", "category", "fromAccountId", "toAccountId"],

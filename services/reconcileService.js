@@ -5,6 +5,7 @@ const { getCalculatedCheckingBalance } = require("./checkingService");
 const { interestTitle } = require("./debtInterestService");
 const { HttpError } = require("../middleware/errorHandler");
 const { setBalanceAnchor } = require("./balanceAnchorService");
+const { isCashAdvance } = require("./cashAdvanceService");
 
 const round2 = (n) => Math.round(n * 100) / 100;
 
@@ -28,7 +29,8 @@ const rowEffect = (account, row) => {
     return 0;
   }
   if (row.toAccountId === id) return -amount;
-  if (row.fromAccountId === id && !row.toAccountId) return amount;
+  // A cash advance names Checking as its target, and still raises what the card owes
+  if (row.fromAccountId === id && (!row.toAccountId || isCashAdvance(row))) return amount;
   return 0;
 };
 
@@ -52,7 +54,7 @@ const getBalanceAsOf = async (account, date, todayStr, dbTx) => {
   }
   const rows = await Transaction.findAll({
     where,
-    attributes: ["amount", "type", "fromAccountId", "toAccountId"],
+    attributes: ["amount", "type", "category", "fromAccountId", "toAccountId"],
     transaction: dbTx,
     raw: true,
   });

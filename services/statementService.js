@@ -1,5 +1,6 @@
 const { Op } = require("sequelize");
 const { Transaction } = require("../models");
+const { CASH_ADVANCE_CATEGORY } = require("../constants/categories");
 
 // Card statement cycles. A card with a statementDay closes its statement on that day each month (the
 // last day of a shorter month: 31 -> Feb 28, Apr 30). Charges dated on the statement date are on that
@@ -125,7 +126,7 @@ const getScheduledCardPayment = async (card, statement, todayStr, dbTx = null) =
 /**
  * Splits a card's balance around its last statement date.
  * - newCharges: cleared rows that raised the card after the statement date, up to today (purchases,
- *   interest and upward adjustments; refunds count negative).
+ *   cash advances, interest and upward adjustments; refunds count negative).
  * - statementBalance: what is still owed on the last statement = balance - newCharges, so payments
  *   made since lower it. Never below 0 or above the balance.
  * - dueDate: from the card's due day (the day of its dueDate), or null when the card has none.
@@ -142,7 +143,7 @@ const getCardStatement = async (card, todayStr, dbTx = null) => {
   const charged = await Transaction.sum("amount", {
     where: {
       fromAccountId: card.id,
-      toAccountId: null,
+      [Op.or]: [{ toAccountId: null }, { category: CASH_ADVANCE_CATEGORY }],
       type: { [Op.in]: ["EXPENSE", "TRANSFER"] },
       isCleared: true,
       date: { [Op.gt]: statementDate, [Op.lte]: todayStr },
