@@ -39,6 +39,8 @@ const {
   listTrash,
 } = require("../services/trashService");
 
+const { assertCashAdvanceEdit } = require("../services/cashAdvanceService");
+
 // Categories POST /expenses takes only with an account: "target" = a card or debt being paid
 // (targetAccountId/toAccountId); "card" = charged to a credit card (creditCardId) with no target,
 // since a target would make it a payment that lowers the card or debt instead of raising it.
@@ -551,6 +553,8 @@ router.put(
         await dbTx.rollback();
         return res.status(404).json({ error: "Transaction not found" });
       }
+
+      assertCashAdvanceEdit(trx, req.body);
 
       const archivedBefore = await snapshotArchivedBalances(dbTx);
       const wasCleared = Boolean(trx.isCleared);

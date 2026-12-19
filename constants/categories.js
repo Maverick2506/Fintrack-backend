@@ -29,6 +29,9 @@ const SYSTEM_CATEGORIES = [
   "Debt Payment",
 ];
 
+/** Money borrowed on a card into Checking (services/cashAdvanceService). POST /expenses refuses it. */
+const CASH_ADVANCE_CATEGORY = "Cash Advance";
+
 /** Every category POST /expenses accepts. */
 const TRANSACTION_CATEGORIES = [...EXPENSE_CATEGORIES, ...SYSTEM_CATEGORIES];
 
@@ -42,6 +45,7 @@ module.exports = {
   EXPENSE_CATEGORIES,
   ALL_CATEGORIES,
   SYSTEM_CATEGORIES,
+  CASH_ADVANCE_CATEGORY,
   TRANSACTION_CATEGORIES,
   canonicalCategory,
 };
