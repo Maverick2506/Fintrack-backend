@@ -39,7 +39,12 @@ const {
   listTrash,
 } = require("../services/trashService");
 
-const { assertCashAdvanceEdit } = require("../services/cashAdvanceService");
+const {
+  isCashAdvance,
+  advanceState,
+  moveCashAdvance,
+  assertCashAdvanceEdit,
+} = require("../services/cashAdvanceService");
 
 // Categories POST /expenses takes only with an account: "target" = a card or debt being paid
 // (targetAccountId/toAccountId); "card" = charged to a credit card (creditCardId) with no target,
@@ -559,8 +564,10 @@ router.put(
       const archivedBefore = await snapshotArchivedBalances(dbTx);
       const wasCleared = Boolean(trx.isCleared);
       const wasBalanceApplied = Boolean(trx.balanceApplied);
+      // A cash advance moves two balances, each by its own last sync (moveCashAdvance, below)
+      const advanceBefore = isCashAdvance(trx) ? advanceState(trx) : null;
       // Reverse old transaction's effect on any linked credit card / debt / savings account
-      await adjustAccountForTransaction(trx, -1, dbTx);
+      if (!advanceBefore) await adjustAccountForTransaction(trx, -1, dbTx);
 
       let fromAccountId = trx.fromAccountId;
       // Interest and statement-sync rows are charged to a debt. The edit form only knows cards, so an
@@ -847,12 +854,16 @@ router.put(
 
       // Apply updated transaction's effect on linked account, preserving applied status if it had already been applied
       // or if transitioning from unpaid to paid (e.g. overdue bill paid manually)
-      await adjustAccountForTransaction(
-        trx,
-        1,
-        dbTx,
-        wasBalanceApplied || (!wasCleared && nextIsCleared)
-      );
+      if (advanceBefore) {
+        await moveCashAdvance(trx, advanceBefore, advanceState(trx), dbTx);
+      } else {
+        await adjustAccountForTransaction(
+          trx,
+          1,
+          dbTx,
+          wasBalanceApplied || (!wasCleared && nextIsCleared)
+        );
+      }
 
       // A bill a savings goal saves for, just marked paid: pay it from the goal when asked
       // ("Pay from <fund>"), then roll recurring funds on to the next charge

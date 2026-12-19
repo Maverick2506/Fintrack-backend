@@ -1,4 +1,5 @@
 const { Account } = require("../models");
+const { CASH_ADVANCE_CATEGORY } = require("../constants/categories");
 const { toZonedTime, format } = require("date-fns-tz");
 
 const TIMEZONE = "America/Toronto";
@@ -8,8 +9,10 @@ const getTodayString = () =>
     timeZone: TIMEZONE,
   });
 
-// Money borrowed on a credit card and put into Checking
-const isAdvance = (fromAcc, toAcc) => fromAcc?.type === "CREDIT_CARD" && toAcc?.type === "CHECKING";
+// Money borrowed on a credit card and put into Checking. Only the category makes it one: any other
+// transfer from a card to Checking never moved the card, so editing it must not start to.
+const isAdvance = (trx, fromAcc, toAcc) =>
+  trx.category === CASH_ADVANCE_CATEGORY && fromAcc?.type === "CREDIT_CARD" && toAcc?.type === "CHECKING";
 
 // Apply or reverse balance effect of a cleared transaction on linked non-checking accounts
 const adjustAccountForTransaction = async (
@@ -85,7 +88,7 @@ const adjustAccountForTransaction = async (
     //    Only the archive, final-payment and adjust-to-$0 flows (accountArchiveService) create these rows.
     //    A TRANSFER out of a card or debt to no account is a statement-sync Adjustment that raises
     //    what is owed (reconcileService); it is not spending.
-    //    A TRANSFER from a card into Checking is a cash advance (cashAdvanceService): the card owes more.
+    //    A "Cash Advance" TRANSFER from a card into Checking is borrowed money (cashAdvanceService): the card owes more.
     if (trx.type === "TRANSFER" && trx.fromAccountId) {
       const fromAcc = await Account.findByPk(trx.fromAccountId, { transaction: dbTx });
       if (fromAcc && fromAcc.type === "SAVINGS_GOAL") {
@@ -98,7 +101,7 @@ const adjustAccountForTransaction = async (
       } else if (
         fromAcc &&
         ((!trx.toAccountId && (fromAcc.type === "CREDIT_CARD" || fromAcc.type === "DEBT")) ||
-          isAdvance(fromAcc, toAcc))
+          isAdvance(trx, fromAcc, toAcc))
       ) {
         await Account.increment("initialBalance", {
           by: amount,
@@ -160,7 +163,7 @@ const adjustAccountForTransaction = async (
       } else if (
         fromAcc &&
         ((!trx.toAccountId && (fromAcc.type === "CREDIT_CARD" || fromAcc.type === "DEBT")) ||
-          isAdvance(fromAcc, toAcc))
+          isAdvance(trx, fromAcc, toAcc))
       ) {
         await Account.increment("initialBalance", {
           by: -amount,

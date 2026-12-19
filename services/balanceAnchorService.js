@@ -41,4 +41,4 @@ const setBalanceAnchor = async (accountId, date, dbTx = null) => {
   }
 };
 
-module.exports = { getBalanceAnchor, setBalanceAnchor, anchorKey };
+module.exports = { getBalanceAnchor, setBalanceAnchor, anchorKey, torontoDate };

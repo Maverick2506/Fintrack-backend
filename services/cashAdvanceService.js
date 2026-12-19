@@ -1,7 +1,7 @@
-const { Transaction } = require("../models");
+const { Account, Transaction } = require("../models");
 const { CASH_ADVANCE_CATEGORY } = require("../constants/categories");
-const { applyImportedRow, getTodayString } = require("./accountBalanceService");
-const { getBalanceAnchor } = require("./balanceAnchorService");
+const { offsetCheckingHistory, getTodayString } = require("./accountBalanceService");
+const { getBalanceAnchor, torontoDate } = require("./balanceAnchorService");
 const { getPrimaryCheckingAccount } = require("./checkingService");
 const { HttpError } = require("../middleware/errorHandler");
 
@@ -13,9 +13,52 @@ const assertNotFuture = (date, todayStr) => {
   if (date > todayStr) throw new HttpError(400, "A cash advance can't be dated in the future.");
 };
 
+// True when the account's balance already includes an advance dated `date`: it was set or synced after
+// that date, or on it for an advance added on a later day. Added the same day as the sync, it still counts.
+const isIncluded = async (account, trx, date, dbTx) => {
+  const anchor = await getBalanceAnchor(account, dbTx);
+  if (!anchor || date > anchor) return false;
+  return date < anchor || torontoDate(new Date(trx.createdAt)) !== date;
+};
+
 /**
- * Records a cash advance. Like a bank import, each side is history when that account's balance was
- * set or synced on or after the date: the balance already includes it and doesn't change.
+ * Moves both balances from what the advance was (`before`) to what it is now (`after`), each
+ * { amount, date } or null (not there: before adding or restoring, after deleting). A version that an
+ * account's balance already includes counts for 0 on that side. Must run inside dbTx.
+ * Returns { checking, card }: whether each balance already includes `after`.
+ */
+const moveCashAdvance = async (trx, before, after, dbTx) => {
+  const round2 = (n) => Math.round(n * 100) / 100;
+  const amountOf = (v) => (v ? parseFloat(v.amount) || 0 : 0);
+  const sideChange = async (accountId) => {
+    const account = accountId ? await Account.findByPk(accountId, { transaction: dbTx }) : null;
+    if (!account) return { change: 0, included: false };
+    const wasIncluded = before ? await isIncluded(account, trx, before.date, dbTx) : false;
+    const included = after ? await isIncluded(account, trx, after.date, dbTx) : false;
+    const change = round2((included ? 0 : amountOf(after)) - (wasIncluded ? 0 : amountOf(before)));
+    return { change, included };
+  };
+  const card = await sideChange(trx.fromAccountId);
+  const checking = await sideChange(trx.toAccountId);
+
+  if (card.change) {
+    await Account.increment("initialBalance", { by: card.change, where: { id: trx.fromAccountId }, transaction: dbTx });
+  }
+  // Checking is computed from its rows, so it already moved by the full amount: take off the rest
+  const computed = round2(amountOf(after) - amountOf(before));
+  if (trx.toAccountId) await offsetCheckingHistory(trx.toAccountId, round2(computed - checking.change), dbTx);
+
+  trx.balanceApplied = Boolean(after);
+  await trx.save({ fields: ["balanceApplied"], transaction: dbTx });
+  return { checking: checking.included, card: card.included };
+};
+
+// What moveCashAdvance needs to know about the row as it is now
+const advanceState = (trx) => ({ amount: trx.amount, date: trx.date });
+
+/**
+ * Records a cash advance. Each side is history when that account's balance was set or synced on or
+ * after the date: the balance already includes it and doesn't change.
  * Returns { transaction, alreadyIncluded: { checking, card } }. Must run inside dbTx.
  */
 const recordCashAdvance = async (card, { amount, date, name, clientRef, notes, tags }, dbTx) => {
@@ -26,12 +69,6 @@ const recordCashAdvance = async (card, { amount, date, name, clientRef, notes, t
   const advanceDate = date || todayStr;
   assertNotFuture(advanceDate, todayStr);
   const checking = await getPrimaryCheckingAccount(dbTx);
-  // Synced today, then an advance today: the sync came first, so today's advance still counts
-  const includes = async (account) => {
-    const anchor = advanceDate < todayStr ? await getBalanceAnchor(account, dbTx) : null;
-    return Boolean(anchor && advanceDate <= anchor);
-  };
-  const alreadyIncluded = { checking: await includes(checking), card: await includes(card) };
 
   const transaction = await Transaction.create(
     {
@@ -50,12 +87,7 @@ const recordCashAdvance = async (card, { amount, date, name, clientRef, notes, t
     },
     { transaction: dbTx }
   );
-  await applyImportedRow(
-    transaction,
-    checking.id,
-    { checkingHistory: alreadyIncluded.checking, storedHistory: alreadyIncluded.card },
-    dbTx
-  );
+  const alreadyIncluded = await moveCashAdvance(transaction, null, advanceState(transaction), dbTx);
   return { transaction, alreadyIncluded };
 };
 
@@ -92,4 +124,10 @@ const assertCashAdvanceEdit = (trx, body) => {
   delete body.toAccountId;
 };
 
-module.exports = { isCashAdvance, recordCashAdvance, assertCashAdvanceEdit };
+module.exports = {
+  isCashAdvance,
+  recordCashAdvance,
+  assertCashAdvanceEdit,
+  moveCashAdvance,
+  advanceState,
+};

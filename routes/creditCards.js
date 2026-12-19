@@ -7,7 +7,7 @@ const { validateBody, validateIdParam, schemas } = require("../middleware/valida
 const { asyncHandler, HttpError } = require("../middleware/errorHandler");
 const { retireAccount } = require("../services/accountArchiveService");
 const { setBalanceAnchor } = require("../services/balanceAnchorService");
-const { recordCashAdvance } = require("../services/cashAdvanceService");
+const { isCashAdvance, recordCashAdvance } = require("../services/cashAdvanceService");
 const { isClientRefConflict } = require("../services/clientRefService");
 const crypto = require("crypto");
 const { getCardStatement } = require("../services/statementService");
@@ -130,8 +130,14 @@ router.post(
   asyncHandler(async (req, res) => {
     const { clientRef } = req.body;
     // A deleted row still holds its clientRef in the unique index, so look in the Trash too
-    const findSaved = () =>
-      clientRef ? Transaction.findOne({ where: { clientRef }, paranoid: false }) : null;
+    const findSaved = async () => {
+      const row = clientRef ? await Transaction.findOne({ where: { clientRef }, paranoid: false }) : null;
+      // The message must not say "clientRef": the website takes that 409 as "already saved"
+      if (row && !(isCashAdvance(row) && row.fromAccountId === req.params.id)) {
+        throw new HttpError(409, "That request id is already used by another transaction. Nothing was saved.");
+      }
+      return row;
+    };
     const saved = await findSaved();
     if (saved) return res.json({ ...saved.toJSON(), isDuplicate: true });
 

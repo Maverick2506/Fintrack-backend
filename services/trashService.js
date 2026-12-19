@@ -8,6 +8,7 @@ const {
 const { ACTIVE_RECURRENCES } = require("../routes/recurring");
 const { getPrimaryCheckingAccount } = require("./checkingService");
 const { HttpError } = require("../middleware/errorHandler");
+const { isCashAdvance, advanceState, moveCashAdvance } = require("./cashAdvanceService");
 
 // Trash (soft delete): a deleted transaction keeps its row with deletedAt set, so it can be restored.
 // Delete takes its balance off any card, debt or goal; restore puts exactly that back.
@@ -28,7 +29,8 @@ const softDeleteTransactions = async (rows, dbTx) => {
     // to the charge, as when it is un-marked. Restoring the row pays from the fund again.
     if (trx.isCleared) await undoFundPaymentsOnDelete(trx, dbTx);
     const wasApplied = Boolean(trx.balanceApplied);
-    await adjustAccountForTransaction(trx, -1, dbTx);
+    if (isCashAdvance(trx)) await moveCashAdvance(trx, advanceState(trx), null, dbTx);
+    else await adjustAccountForTransaction(trx, -1, dbTx);
     trx.balanceReversedOnDelete = wasApplied;
     await trx.save({ fields: ["balanceReversedOnDelete"], transaction: dbTx });
   }
@@ -111,7 +113,8 @@ const restoreTransactions = async (ids, dbTx) => {
       moved.push({ id: trx.id, title: trx.title, archivedAccount: plan.archivedAccount });
     } else if (trx.balanceReversedOnDelete) {
       // forceApply: the row was applied before its delete, whatever its date
-      await adjustAccountForTransaction(trx, 1, dbTx, true);
+      if (isCashAdvance(trx)) await moveCashAdvance(trx, null, advanceState(trx), dbTx);
+      else await adjustAccountForTransaction(trx, 1, dbTx, true);
     }
     // After the row's own balance, so a card payment's bill window and the fund amounts are as before
     if (plan.action === "restore") await redoFundPaymentsOnRestore(trx, todayStr, dbTx);
