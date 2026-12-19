@@ -4345,6 +4345,18 @@ async function runTestSuite() {
   });
   assert(matchCount === 1, "Database strictly contains exactly 1 record for unique clientRef");
 
+  // The Ledger list (GET /expenses/all) carries each row's clientRef, so an app whose save timed out
+  // but arrived can see it is already saved and drop its queued copy
+  const s31Ledger = await request({
+    hostname: "localhost",
+    port: 8000,
+    path: "/api/expenses/all?from=2026-04-01&to=2026-04-30",
+    method: "GET",
+    headers: authHeaders,
+  });
+  const ledgerRow = (s31Ledger.body.rows || []).find((r) => r.id === expId1);
+  assert(ledgerRow && ledgerRow.clientRef === testClientRef1, "GET /expenses/all returns the row's clientRef");
+
   // 3. First paycheque submission with clientRef
   const payRes1 = await request(
     {
@@ -10870,6 +10882,217 @@ async function runTestSuite() {
   const s75NoLogin = await request({ hostname: "localhost", port: 8000, path: "/api/expenses/payees", method: "GET" });
   assert(s75NoLogin.status === 401, `The payee list needs a login (got ${s75NoLogin.status})`);
   await Transaction.destroy({ where: { id: { [Op.in]: s75Made.map((t) => t.id) } }, force: true, paranoid: false });
+
+  // --- Suite 78: cash advances (card -> Checking) ---
+  console.log("\n--- Suite 78: a cash advance raises Checking and the card, is not income or spending, and respects each sync date ---");
+  const { getPrimaryCheckingAccount: s78GetChecking, getCalculatedCheckingBalance: s78Calc } = require("../services/checkingService");
+  const { getCardStatement: s78Statement } = require("../services/statementService");
+  const { reconcileAccount: s78Reconcile } = require("../services/reconcileService");
+  const s78Today = getTorontoToday();
+  const s78Day = (n) => getTorontoOffsetDate(n);
+  const s78Checking = await s78GetChecking();
+  const s78Card = await Account.create({ name: "Suite78 Card", type: "CREDIT_CARD", initialBalance: 100, creditLimit: 5000 });
+  const s78CheckingKey = `balance_anchor:${s78Checking.id}`;
+  const s78CardKey = `balance_anchor:${s78Card.id}`;
+  const s78SavedAnchor = (await Setting.findByPk(s78CheckingKey))?.value ?? null;
+  const s78SavedCreated = s78Checking.createdAt;
+  const s78SetCreated = (id, when) =>
+    sequelize.query("UPDATE Accounts SET createdAt = :when WHERE id = :id", { replacements: { id, when } });
+  // Both accounts as if made long ago and last synced 10 days ago
+  const s78Old = "2020-01-01 12:00:00.000 +00:00";
+  await s78SetCreated(s78Card.id, s78Old);
+  await s78SetCreated(s78Checking.id, s78Old);
+  await Setting.upsert({ key: s78CheckingKey, value: s78Day(-10) });
+  await Setting.upsert({ key: s78CardKey, value: s78Day(-10) });
+  // Earlier suites' sync rows on Checking would count as a later sync
+  const s78Syncs = await Transaction.findAll({
+    where: { title: { [Op.like]: "Statement sync – %" }, [Op.or]: [{ fromAccountId: s78Checking.id }, { toAccountId: s78Checking.id }] },
+  });
+  for (const t of s78Syncs) await t.update({ title: `s78 ${t.title}` });
+
+  const s78Call = (method, path, body, headers = authHeaders) =>
+    request({ hostname: "localhost", port: 8000, path: `/api${path}`, method, headers: { ...headers, "Content-Type": "application/json" } }, body);
+  const s78Advance = (body, id = s78Card.id) => s78Call("POST", `/credit-cards/${id}/cash-advance`, body);
+  const s78Bal = async () => ({
+    checking: await s78Calc(await Account.findByPk(s78Checking.id), s78Today),
+    card: Math.round(parseFloat((await Account.findByPk(s78Card.id)).initialBalance) * 100) / 100,
+  });
+  const s78Moved = (a, b) => [Math.round((b.checking - a.checking) * 100) / 100, Math.round((b.card - a.card) * 100) / 100].join("/");
+  const s78Month = async () => (await s78Call("GET", "/dashboard")).body;
+  const s78Start = await s78Bal();
+  const s78DashBefore = await s78Month();
+
+  const s78Ref = require("crypto").randomUUID();
+  const s78A = await s78Advance({ amount: 300, clientRef: s78Ref });
+  const s78AfterA = await s78Bal();
+  assert(
+    s78A.status === 201 && s78A.body.type === "TRANSFER" && s78A.body.category === "Cash Advance" && s78A.body.title === "Cash advance from Suite78 Card" &&
+      s78A.body.date === s78Today && s78Moved(s78Start, s78AfterA) === "300/300",
+    `$300 today raises Checking and the card by 300 (got ${s78A.status}, ${s78Moved(s78Start, s78AfterA)})`
+  );
+  const s78Again = await s78Advance({ amount: 300, clientRef: s78Ref });
+  assert(
+    s78Again.status === 200 && s78Again.body.id === s78A.body.id && s78Again.body.isDuplicate === true && s78Moved(s78Start, await s78Bal()) === "300/300",
+    `A retry with the same clientRef adds nothing (got ${s78Again.status})`
+  );
+  const s78DashAfter = await s78Month();
+  const s78Totals = (d) => JSON.stringify(d.monthlySummary);
+  assert(
+    typeof s78DashAfter.monthlySummary?.totalIncome === "number" && s78Totals(s78DashBefore) === s78Totals(s78DashAfter),
+    `The month's income and spending don't change (got ${s78Totals(s78DashAfter)})`
+  );
+
+  // Dates: after both syncs, between them, and before both
+  const s78B = await s78Advance({ amount: 50, date: s78Day(-5) });
+  const s78AfterB = await s78Bal();
+  assert(
+    s78B.status === 201 && s78Moved(s78AfterA, s78AfterB) === "50/50" && !s78B.body.alreadyIncluded.checking && !s78B.body.alreadyIncluded.card,
+    `A past advance after both syncs raises both (got ${s78Moved(s78AfterA, s78AfterB)})`
+  );
+  await Setting.upsert({ key: s78CardKey, value: s78Day(-3) });
+  const s78C = await s78Advance({ amount: 40, date: s78Day(-5) });
+  const s78AfterC = await s78Bal();
+  assert(
+    s78Moved(s78AfterB, s78AfterC) === "40/0" && s78C.body.alreadyIncluded.card === true && s78C.body.alreadyIncluded.checking === false,
+    `A card synced after it already includes it: only Checking goes up (got ${s78Moved(s78AfterB, s78AfterC)})`
+  );
+  const s78D = await s78Advance({ amount: 30, date: s78Day(-20) });
+  const s78AfterD = await s78Bal();
+  assert(
+    s78Moved(s78AfterC, s78AfterD) === "0/0" && s78D.body.alreadyIncluded.card && s78D.body.alreadyIncluded.checking,
+    `One before both syncs is history: no balance changes (got ${s78Moved(s78AfterC, s78AfterD)})`
+  );
+
+  // Edit, delete, restore
+  const s78Edit = await s78Call("PUT", `/expenses/${s78A.body.id}`, {
+    name: "ATM advance", amount: 250, due_date: s78Today, category: "Cash Advance", creditCardId: s78Card.id, targetAccountId: null, recurrence: "none", is_paid: true,
+  });
+  const s78AfterEdit = await s78Bal();
+  assert(
+    s78Edit.status === 200 && s78Edit.body.title === "ATM advance" && s78Edit.body.fromAccountId === s78Card.id &&
+      s78Edit.body.toAccountId === s78Checking.id && s78Edit.body.type === "TRANSFER" && s78Moved(s78AfterD, s78AfterEdit) === "-50/-50",
+    `Editing 300 to 250 lowers both by 50 and keeps the accounts (got ${s78Edit.status}, ${s78Moved(s78AfterD, s78AfterEdit)})`
+  );
+  const s78Expense = await Transaction.create({ title: "Suite78 Shop", amount: 5, date: s78Today, type: "EXPENSE", category: "Other", isCleared: true, balanceApplied: true, fromAccountId: s78Checking.id });
+  const s78WithExpense = await s78Bal();
+  const s78BadEdits = [];
+  for (const body of [{ category: "Shopping" }, { is_paid: false }, { recurrence: "monthly" }, { creditCardId: null }, { due_date: s78Day(3) }, { targetAccountId: s78Card.id }]) {
+    s78BadEdits.push((await s78Call("PUT", `/expenses/${s78A.body.id}`, body)).status);
+  }
+  const s78Into = await s78Call("PUT", `/expenses/${s78Expense.id}`, { category: "cash advance" });
+  assert(
+    s78BadEdits.every((st) => st === 400) && s78Into.status === 400 && s78Moved(s78WithExpense, await s78Bal()) === "0/0",
+    `Its category, card, paid state and schedule can't change, and no other row can become one (got ${s78BadEdits}, ${s78Into.status})`
+  );
+  const s78Del = await s78Call("DELETE", `/expenses/${s78A.body.id}`);
+  const s78AfterDel = await s78Bal();
+  const s78Rest = await s78Call("POST", "/expenses/restore", { ids: [s78A.body.id] });
+  assert(
+    s78Del.status === 204 && s78Moved(s78WithExpense, s78AfterDel) === "-250/-250" && s78Rest.status === 200 && s78Moved(s78WithExpense, await s78Bal()) === "0/0",
+    `Deleting lowers both by 250 and restoring brings it back (got ${s78Moved(s78WithExpense, s78AfterDel)})`
+  );
+
+  // An advance a sync already covers: no edit, delete or restore moves a balance (D: before both syncs)
+  const s78Put = (id, body) => s78Call("PUT", `/expenses/${id}`, body);
+  const s78H0 = await s78Bal();
+  await s78Put(s78D.body.id, { amount: 75 });
+  const s78HEdit = s78Moved(s78H0, await s78Bal());
+  await s78Call("DELETE", `/expenses/${s78D.body.id}`);
+  const s78HDel = s78Moved(s78H0, await s78Bal());
+  await s78Call("POST", "/expenses/restore", { ids: [s78D.body.id] });
+  assert(
+    s78HEdit === "0/0" && s78HDel === "0/0" && s78Moved(s78H0, await s78Bal()) === "0/0",
+    `Editing, deleting and restoring an advance both syncs cover moves nothing (got ${s78HEdit}, ${s78HDel}, ${s78Moved(s78H0, await s78Bal())})`
+  );
+  await s78Put(s78C.body.id, { amount: 45 });
+  const s78HalfEdit = s78Moved(s78H0, await s78Bal());
+  await s78Put(s78C.body.id, { amount: 40 });
+  assert(s78HalfEdit === "5/0", `One only the card's sync covers: an edit moves Checking alone (got ${s78HalfEdit})`);
+  await s78Put(s78D.body.id, { due_date: s78Today });
+  const s78Out = s78Moved(s78H0, await s78Bal());
+  await s78Put(s78D.body.id, { due_date: s78Day(-20), amount: 30 });
+  assert(
+    s78Out === "75/75" && s78Moved(s78H0, await s78Bal()) === "0/0",
+    `Moving its date past the syncs counts it, and moving it back takes it off (got ${s78Out}, ${s78Moved(s78H0, await s78Bal())})`
+  );
+  // Synced, then an advance the same day: it counts, and still does when it is edited
+  await Setting.upsert({ key: s78CardKey, value: s78Today });
+  await s78Put(s78A.body.id, { amount: 260 });
+  const s78SameDay = s78Moved(s78H0, await s78Bal());
+  await s78Put(s78A.body.id, { amount: 250 });
+  await Setting.upsert({ key: s78CardKey, value: s78Day(-3) });
+  assert(s78SameDay === "10/10", `An advance added the day of the sync still counts when edited (got ${s78SameDay})`);
+
+  // A card -> Checking transfer from before cash advances never moved the card; a notes edit must not either
+  const s78Older = await Transaction.create({
+    title: "Suite78 Older Transfer", amount: 200, date: s78Today, type: "TRANSFER", category: "Transfer", isCleared: true,
+    balanceApplied: false, fromAccountId: s78Card.id, toAccountId: s78Checking.id,
+  });
+  const s78O0 = await s78Bal();
+  const s78Note = await s78Put(s78Older.id, { notes: "just a note" });
+  const s78OEdit = s78Moved(s78O0, await s78Bal());
+  assert(s78Note.status === 200 && s78OEdit === "0/0", `Editing an older transfer's notes moves nothing (got ${s78Note.status}, ${s78OEdit})`);
+  await s78Older.destroy({ force: true });
+
+  // A clientRef another transaction holds isn't a saved advance
+  const s78OtherRef = require("crypto").randomUUID();
+  await s78Expense.update({ clientRef: s78OtherRef });
+  const s78Clash = await s78Advance({ amount: 500, clientRef: s78OtherRef });
+  assert(
+    s78Clash.status === 409 && !/clientRef/i.test(s78Clash.body.error) && s78Moved(s78H0, await s78Bal()) === "0/0",
+    `A clientRef used by another transaction is refused, not reported as saved (got ${s78Clash.status} ${s78Clash.body?.error})`
+  );
+
+  // Card statement and Sync with statement count it as a new charge
+  const s78Dom = Number(s78Day(-1).slice(8));
+  const s78CardRow = await Account.findByPk(s78Card.id);
+  await s78CardRow.update({ statementDay: s78Dom });
+  const s78St = await s78Statement(s78CardRow, s78Today);
+  assert(s78St.newCharges === 250, `Today's advance is a new charge after yesterday's statement (got ${s78St.newCharges})`);
+  const s78Before = (await s78Bal()).card;
+  const s78Tx = await sequelize.transaction();
+  await s78Reconcile(await Account.findByPk(s78Card.id, { transaction: s78Tx }), { actualBalance: s78Before - 250 + 10, date: s78Day(-1), reason: "adjustment" }, s78Tx);
+  await s78Tx.commit();
+  assert(
+    (await s78Bal()).card === Math.round((s78Before + 10) * 100) / 100,
+    `Syncing yesterday's statement leaves today's advance on top (got ${(await s78Bal()).card}, want ${s78Before + 10})`
+  );
+
+  // Importing the Checking statement afterwards links to it
+  const { buildPreview: s78Preview } = require("../services/importService");
+  const s78P = await s78Preview(s78Checking, [{ line: 1, date: s78Today, description: "INTERNET TRANSFER 78", amount: 250, direction: "in", occurrence: 1 }]);
+  assert(
+    s78P.rows[0].status === "match" && s78P.rows[0].match.id === s78A.body.id && s78P.rows[0].balanceEffect === 0,
+    `The bank's deposit matches the recorded advance instead of becoming income (got ${s78P.rows[0].status})`
+  );
+
+  // Refused requests
+  const s78Bad = [
+    await s78Advance({ amount: 0 }),
+    await s78Advance({ amount: -5 }),
+    await s78Advance({ amount: 0.001 }),
+    await s78Advance({ amount: 10, date: s78Day(1) }),
+    await s78Advance({ amount: 10, date: "2026-02-31" }),
+    await s78Call("POST", "/expenses", { name: "x", amount: 5, category: "Cash Advance", creditCardId: s78Card.id }),
+  ].map((r) => r.status);
+  const s78NotCard = await s78Advance({ amount: 10 }, s78Checking.id);
+  await Account.update({ isActive: false }, { where: { id: s78Card.id } });
+  const s78Archived = await s78Advance({ amount: 10 });
+  const s78NoLogin = await s78Call("POST", `/credit-cards/${s78Card.id}/cash-advance`, { amount: 10 }, {});
+  assert(
+    s78Bad.every((st) => st === 400) && s78NotCard.status === 404 && s78Archived.status === 409 && s78NoLogin.status === 401,
+    `Bad amounts, future or impossible dates and POST /expenses are 400, not a card 404, archived 409, no login 401 (got ${s78Bad}, ${s78NotCard.status}, ${s78Archived.status}, ${s78NoLogin.status})`
+  );
+
+  // Put Checking back as it was
+  await Transaction.destroy({ where: { [Op.or]: [{ fromAccountId: s78Card.id }, { toAccountId: s78Card.id }, { id: s78Expense.id }] }, force: true });
+  await Account.update({ initialBalance: s78Checking.initialBalance }, { where: { id: s78Checking.id } });
+  for (const t of s78Syncs) await t.update({ title: t.title.replace(/^s78 /, "") });
+  if (s78SavedAnchor === null) await Setting.destroy({ where: { key: s78CheckingKey } });
+  else await Setting.upsert({ key: s78CheckingKey, value: s78SavedAnchor });
+  await s78SetCreated(s78Checking.id, s78SavedCreated);
+  await Setting.destroy({ where: { key: s78CardKey } });
+  await s78Card.destroy({ force: true });
 
   // --- Suite 76: Sign out all devices (token_version in the JWT). Runs last: it signs out the suite's token ---
   console.log("\n--- Suite 76: Sign out all devices: older tokens get 401, a new login works, feed and widget keys keep working ---");

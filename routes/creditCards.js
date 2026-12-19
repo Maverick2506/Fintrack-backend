@@ -7,6 +7,8 @@ const { validateBody, validateIdParam, schemas } = require("../middleware/valida
 const { asyncHandler, HttpError } = require("../middleware/errorHandler");
 const { retireAccount } = require("../services/accountArchiveService");
 const { setBalanceAnchor } = require("../services/balanceAnchorService");
+const { isCashAdvance, recordCashAdvance } = require("../services/cashAdvanceService");
+const { isClientRefConflict } = require("../services/clientRefService");
 const crypto = require("crypto");
 const { getCardStatement } = require("../services/statementService");
 const { getPrimaryCheckingAccount } = require("../services/checkingService");
@@ -113,6 +115,44 @@ router.post(
       res.json({ ...card.toJSON(), currentBalance: card.initialBalance, paymentId: payment.id, cardFunds });
     } catch (error) {
       await dbTx.rollback();
+      throw error;
+    }
+  })
+);
+
+// Cash advance: money from the card into Checking. Raises both balances; not income or spending.
+router.post(
+  "/credit-cards/:id/cash-advance",
+  validateBody(schemas.cashAdvance),
+  asyncHandler(async (req, res) => {
+    const { clientRef } = req.body;
+    // A deleted row still holds its clientRef in the unique index, so look in the Trash too
+    const findSaved = async () => {
+      const row = clientRef ? await Transaction.findOne({ where: { clientRef }, paranoid: false }) : null;
+      // The message must not say "clientRef": the website takes that 409 as "already saved"
+      if (row && !(isCashAdvance(row) && row.fromAccountId === req.params.id)) {
+        throw new HttpError(409, "That request id is already used by another transaction. Nothing was saved.");
+      }
+      return row;
+    };
+    const saved = await findSaved();
+    if (saved) return res.json({ ...saved.toJSON(), isDuplicate: true });
+
+    const dbTx = await sequelize.transaction();
+    try {
+      const card = await Account.findByPk(req.params.id, { transaction: dbTx });
+      if (!card || card.type !== "CREDIT_CARD") throw new HttpError(404, "Credit Card not found");
+      const { transaction, alreadyIncluded } = await recordCashAdvance(card, req.body, dbTx);
+      await card.reload({ transaction: dbTx });
+      await dbTx.commit();
+      res.status(201).json({ ...transaction.toJSON(), alreadyIncluded, cardBalance: card.initialBalance });
+    } catch (error) {
+      await dbTx.rollback();
+      // Two requests with the same clientRef raced past the check above: return the one that saved
+      if (clientRef && isClientRefConflict(error)) {
+        const existing = await findSaved();
+        if (existing) return res.json({ ...existing.toJSON(), isDuplicate: true });
+      }
       throw error;
     }
   })

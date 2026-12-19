@@ -41,6 +41,13 @@ const {
   listTrash,
 } = require("../services/trashService");
 
+const {
+  isCashAdvance,
+  advanceState,
+  moveCashAdvance,
+  assertCashAdvanceEdit,
+} = require("../services/cashAdvanceService");
+
 // Categories POST /expenses takes only with an account: "target" = a card or debt being paid
 // (targetAccountId/toAccountId); "card" = charged to a credit card (creditCardId) with no target,
 // since a target would make it a payment that lowers the card or debt instead of raising it.
@@ -248,6 +255,8 @@ const loadLedgerRows = async (where = {}) => {
     taxApplied: Boolean(t.taxApplied),
     // Imported from a bank CSV and not yet confirmed in the "Review new" inbox
     needsReview: Boolean(t.needsReview),
+    // The id an app gave the row when it saved it, so an app with that save still queued sees it already arrived
+    clientRef: t.clientRef || null,
     notes: t.notes || null,
     tags: tagsOf(t),
     fromAccountId: t.fromAccountId || null,
@@ -545,11 +554,15 @@ router.put(
         return res.status(404).json({ error: "Transaction not found" });
       }
 
+      assertCashAdvanceEdit(trx, req.body);
+
       const archivedBefore = await snapshotArchivedBalances(dbTx);
       const wasCleared = Boolean(trx.isCleared);
       const wasBalanceApplied = Boolean(trx.balanceApplied);
+      // A cash advance moves two balances, each by its own last sync (moveCashAdvance, below)
+      const advanceBefore = isCashAdvance(trx) ? advanceState(trx) : null;
       // Reverse old transaction's effect on any linked credit card / debt / savings account
-      await adjustAccountForTransaction(trx, -1, dbTx);
+      if (!advanceBefore) await adjustAccountForTransaction(trx, -1, dbTx);
 
       let fromAccountId = trx.fromAccountId;
       // Interest and statement-sync rows are charged to a debt. The edit form only knows cards, so an
@@ -829,12 +842,16 @@ router.put(
 
       // Apply updated transaction's effect on linked account, preserving applied status if it had already been applied
       // or if transitioning from unpaid to paid (e.g. overdue bill paid manually)
-      await adjustAccountForTransaction(
-        trx,
-        1,
-        dbTx,
-        wasBalanceApplied || (!wasCleared && nextIsCleared)
-      );
+      if (advanceBefore) {
+        await moveCashAdvance(trx, advanceBefore, advanceState(trx), dbTx);
+      } else {
+        await adjustAccountForTransaction(
+          trx,
+          1,
+          dbTx,
+          wasBalanceApplied || (!wasCleared && nextIsCleared)
+        );
+      }
 
       // A bill a savings goal saves for, just marked paid: pay it from the goal when asked
       // ("Pay from <fund>"), then roll recurring funds on to the next charge

@@ -206,6 +206,26 @@ const schemas = {
     fundBills: fundBillsSchema,
   }),
 
+  cashAdvance: z.object({
+    amount: z.coerce
+      .number()
+      .min(0.01, "Amount must be greater than 0")
+      .max(1000000, "That amount is too large")
+      .transform((n) => Math.round(n * 100) / 100),
+    date: z
+      .string()
+      .regex(dateRegex, "Invalid date format (YYYY-MM-DD)")
+      .refine(
+        (v) => !isNaN(Date.parse(`${v}T12:00:00Z`)) && new Date(`${v}T12:00:00Z`).toISOString().startsWith(v),
+        "That is not a real date"
+      )
+      .optional(),
+    name: z.string().trim().min(1).max(255).optional(),
+    clientRef: z.string().uuid().nullable().optional(),
+    notes: notesField,
+    tags: tagsField,
+  }),
+
   createPaycheque: z.object({
     name: z.string().trim().min(1, "Name is required").max(255),
     amount: z.coerce.number().positive("Amount must be greater than 0"),
