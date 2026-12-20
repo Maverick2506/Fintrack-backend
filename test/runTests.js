@@ -11231,6 +11231,123 @@ async function runTestSuite() {
   await Setting.destroy({ where: { key: s78CardKey } });
   await s78Card.destroy({ force: true });
 
+  // --- Suite 79: the Google Sheets feed counts this month only, matches the forecast, and its script works ---
+  console.log("\n--- Suite 79: Google Sheets feed: month totals, forecast month end, sync row accounts, formula and Apps Script ---");
+  const s79Config = (await s36("/api/export/gemini-config", authHeaders)).body;
+  const s79Today = getTorontoToday();
+  const [s79Y, s79M] = s79Today.split("-").map(Number);
+  const s79MonthEnd = `${s79Today.slice(0, 7)}-${String(new Date(Date.UTC(s79Y, s79M, 0)).getUTCDate()).padStart(2, "0")}`;
+  const s79Load = async () => {
+    const [feed, fc] = await Promise.all([
+      s36(`/api/export/financial-feed.csv?key=${s79Config.feedKey}`),
+      s36("/api/forecast?days=60", authHeaders),
+    ]);
+    const rows = s36ParseCsv(feed.raw || "");
+    const overview = (metric) => parseFloat(((rows.find((r) => r[0] === "OVERVIEW" && r[2] === metric) || [])[3] || "").replace("$", ""));
+    return { raw: feed.raw, rows, overview, fc: fc.body };
+  };
+  const s79Card = await Account.create({ name: "Suite79 Visa", type: "CREDIT_CARD", initialBalance: 100, creditLimit: 1000 });
+  const s79Before = await s79Load();
+  await Transaction.bulkCreate([
+    { title: "Suite79 Month bill", amount: 21, date: s79MonthEnd, type: "EXPENSE", category: "Other", isCleared: false },
+    { title: "Suite79 Month card bill", amount: 13, date: s79MonthEnd, type: "EXPENSE", category: "Other", isCleared: false, fromAccountId: s79Card.id },
+    { title: "Suite79 Next year bill", amount: 777, date: getTorontoOffsetDate(330), type: "EXPENSE", category: "Other", isCleared: false },
+    { title: "Suite79 Cafe", amount: 5, date: s79Today, type: "EXPENSE", category: "Other", isCleared: true },
+    // Variable weekly pay, the newest 6 days ago: the forecast estimates a paycheque for tomorrow
+    ...[900, 1500, 1100, 1300, 1600, 1000, 1400, 1200].map((amount, i) => ({
+      title: "Suite79 Shift Pay", amount, date: getTorontoOffsetDate(-6 - 7 * i), type: "INCOME", category: "Income", isCleared: true,
+    })),
+    // What "Sync with statement" saves when a card owes more, then less, than the app shows
+    { title: "Statement sync – Suite79 up", amount: 24.41, date: s79Today, type: "TRANSFER", category: "Adjustment", isCleared: true, fromAccountId: s79Card.id },
+    { title: "Statement sync – Suite79 down", amount: 0.06, date: s79Today, type: "TRANSFER", category: "Adjustment", isCleared: true, toAccountId: s79Card.id },
+  ]);
+  const s79After = await s79Load();
+  const s79Delta = (metric) => Math.round((s79After.overview(metric) - s79Before.overview(metric)) * 100) / 100;
+  assert(
+    s79Delta("Upcoming Unpaid Bills Total") === 34 && s79Delta("Upcoming Bills (From Checking)") === 21 && s79Delta("Upcoming Bills (On Credit Cards)") === 13,
+    `Bill totals count this month only (got +${s79Delta("Upcoming Unpaid Bills Total")}, +${s79Delta("Upcoming Bills (From Checking)")}, +${s79Delta("Upcoming Bills (On Credit Cards)")})`
+  );
+  const s79IncomeDays = s79After.fc.days.filter((d) => d.date <= s79MonthEnd && d.items.some((it) => it.amount > 0));
+  const s79Income = Math.round(s79IncomeDays.reduce((sum, d) => sum + d.items.reduce((x, it) => x + Math.max(it.amount, 0), 0), 0) * 100) / 100;
+  const s79EndBalance = s79After.fc.days.find((d) => d.date === s79MonthEnd).balance;
+  assert(
+    s79After.overview("Projected Upcoming Income") === s79Income && s79After.overview("Projected End-of-Month Float") === s79EndBalance,
+    `Projected income and month-end float are the forecast's (got ${s79After.overview("Projected Upcoming Income")} / ${s79Income}, ${s79After.overview("Projected End-of-Month Float")} / ${s79EndBalance})`
+  );
+  const s79Account = (title) => (s79After.rows.find((r) => r[0] === "RECENT_TRANSACTIONS" && r[4] === title) || [])[6];
+  assert(
+    s79Account("Statement sync – Suite79 up") === "Suite79 Visa" && s79Account("Statement sync – Suite79 down") === "Suite79 Visa",
+    `A statement sync names only the synced account (got ${s79Account("Statement sync – Suite79 up")}, ${s79Account("Statement sync – Suite79 down")})`
+  );
+  assert(
+    s79Config.sheetFormula === `=IMPORTDATA("${s79Config.feedUrl}")`,
+    "The IMPORTDATA formula is the plain URL (Sheets refuses NOW() inside it)"
+  );
+
+  // Run the generated script against a stand-in for Google's services
+  const s79Run = (fn, responses) => {
+    const log = { clears: 0, values: null, formats: null, toasts: [], sleeps: 0, fetches: 0, triggers: [], error: null };
+    const trigger = (kind) => ({ create: () => log.triggers.push(kind) });
+    const range = {
+      setNumberFormats: (f) => ((log.formats = f), range),
+      setValues: (v) => ((log.values = v), range),
+    };
+    const sheet = { clearContents: () => log.clears++, getRange: () => range };
+    const ss = { getSheetByName: (name) => (name === "FinTrack" ? sheet : null), toast: (m) => log.toasts.push(m) };
+    const menu = { createMenu: () => menu, addItem: () => menu, addToUi: () => {} };
+    const context = {
+      SpreadsheetApp: { getActiveSpreadsheet: () => ss, getUi: () => menu },
+      ScriptApp: {
+        getProjectTriggers: () => [],
+        deleteTrigger: () => {},
+        newTrigger: () => ({
+          timeBased: () => ({ everyHours: (n) => trigger(`every ${n}h`) }),
+          forSpreadsheet: () => ({ onOpen: () => trigger("open") }),
+        }),
+      },
+      Utilities: { sleep: () => log.sleeps++, parseCsv: s36ParseCsv },
+      UrlFetchApp: {
+        fetch: () => {
+          const [code, text] = responses[Math.min(log.fetches++, responses.length - 1)];
+          if (code === 0) throw new Error(`Address unavailable: ${s79Config.feedUrl}`);
+          return { getResponseCode: () => code, getContentText: () => text };
+        },
+      },
+    };
+    try {
+      require("vm").runInNewContext(`${s79Config.appsScript}\n${fn}();`, context);
+    } catch (err) {
+      log.error = err.message;
+    }
+    return log;
+  };
+  const s79Feed = [200, s79After.raw];
+  const s79Setup = s79Run("installTrigger", [s79Feed]);
+  const s79Width = s79Setup.values ? s79Setup.values[0].length : 0;
+  assert(
+    !s79Setup.error && s79Setup.triggers.join() === "every 1h,open" && s79Setup.clears === 1 && s79Width > 0 &&
+      [...s79Setup.values, ...s79Setup.formats].every((r) => r.length === s79Width),
+    `installTrigger adds the hourly and on-open refresh and fills the tab (got ${s79Setup.error || s79Setup.triggers.join()})`
+  );
+  const s79Format = (section, col) => s79Setup.formats[s79Setup.values.findIndex((r) => r[0] === section)][col];
+  assert(
+    s79Format("MONTHLY_CATEGORIES", 1) === "@" && s79Format("MONTHLY_CATEGORIES", 3) === "0.00" && s79Format("PAYEES", 6) === "0" && s79Format("SNAPSHOT_AT", 1) === "@",
+    "Months and dates are written as text, amounts and counts as numbers"
+  );
+  const s79Waking = s79Run("refreshFinTrack", [[503, "busy"], [0], s79Feed]);
+  assert(!s79Waking.error && s79Waking.fetches === 3 && s79Waking.clears === 1, "A server that is waking up is tried again, up to 3 times");
+  const s79Down = s79Run("refreshFinTrack", [[0]]);
+  const s79Html = s79Run("refreshFinTrack", [[200, "<html>Starting</html>"]]);
+  const s79BadKey = s79Run("refreshFinTrack", [[401, "no"]]);
+  assert(
+    [s79Down, s79Html, s79BadKey].every((l) => l.clears === 0 && l.toasts.length === 1 && /^FinTrack sync failed/.test(l.error || "") && !l.error.includes(s79Config.feedKey)) &&
+      s79BadKey.fetches === 1 && s79BadKey.error.includes("feed key"),
+    `A failed refresh keeps the old numbers, fails visibly and never shows the key (got ${s79Down.error}; ${s79Html.error}; ${s79BadKey.error})`
+  );
+  assert(s79Run("onOpen", [s79Feed]).fetches === 0, "onOpen only adds the menu (Google blocks fetches in it)");
+  await Transaction.destroy({ where: { title: { [Op.like]: "%Suite79%" } }, force: true });
+  await s79Card.destroy({ force: true });
+
   // --- Suite 76: Sign out all devices (token_version in the JWT). Runs last: it signs out the suite's token ---
   console.log("\n--- Suite 76: Sign out all devices: older tokens get 401, a new login works, feed and widget keys keep working ---");
   const s76Jwt = require("jsonwebtoken");
