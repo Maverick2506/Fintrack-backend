@@ -35,8 +35,10 @@ const TIMEZONE = "America/Toronto";
 const SETTING_KEY = "gemini_feed_token";
 const FORECAST_DAYS = 60;
 const RECENT_LIMIT = 50;
+const UPCOMING_LIMIT = 20;
 const PAYEES_LIMIT = 300;
 const HISTORY_MONTHS = 12;
+const ONE_SIDED_CATEGORIES = ["Adjustment", "Interest"];
 const DEFAULT_FRONTEND_URL = "https://fintrack-frontend-jet.vercel.app";
 const getFrontendUrl = () =>
   (process.env.FRONTEND_URL || DEFAULT_FRONTEND_URL).trim().replace(/\/+$/, "");
@@ -226,7 +228,6 @@ const getFinancialData = async () => {
           { model: Account, as: "fromAccount" },
           { model: Account, as: "toAccount" },
         ],
-        limit: 20,
       }),
       // Only what has actually happened: paid and dated today or earlier (G3)
       Transaction.findAll({
@@ -265,7 +266,10 @@ const getFinancialData = async () => {
 
   // Archived cards, debts and goals are left out of the feed (history rows keep their names)
   const accounts = allAccounts.filter((a) => a.isActive !== false);
-  const upcomingBills = allUpcomingBills.filter((b) => !usesArchivedAccount(b));
+  const unpaidBills = allUpcomingBills.filter((b) => !usesArchivedAccount(b));
+  // The list shows the next bills whatever their month; the totals count this month only
+  const upcomingBills = unpaidBills.slice(0, UPCOMING_LIMIT);
+  const monthBills = unpaidBills.filter((b) => b.date <= endOfMonth);
 
   const balancesSummary = await getBalancesSummary(null, todayStr);
   const checkingBalance = balancesSummary.checking;
@@ -295,14 +299,14 @@ const getFinancialData = async () => {
     endOfMonth
   );
 
-  const upcomingBillsFromChecking = upcomingBills.filter(
+  const upcomingBillsFromChecking = monthBills.filter(
     (b) => !b.fromAccount || b.fromAccount.type === "CHECKING"
   );
-  const upcomingBillsFromCC = upcomingBills.filter(
+  const upcomingBillsFromCC = monthBills.filter(
     (b) => b.fromAccount && b.fromAccount.type === "CREDIT_CARD"
   );
 
-  const upcomingBillsTotal = upcomingBills.reduce(
+  const upcomingBillsTotal = monthBills.reduce(
     (s, b) => s + parseFloat(b.amount || 0),
     0
   );
@@ -315,10 +319,10 @@ const getFinancialData = async () => {
     0
   );
 
-  // Cash float remaining in checking:
-  // Checking balance + expected income - bills that are actually paid from checking
-  const endOfMonthFloat =
-    checkingBalance + totalProjectedIncome - upcomingCheckingBillsTotal;
+  // Checking on the last day of the month, as the forecast projects it (so it also counts card
+  // statements and debt payments, which have no unpaid row of their own)
+  const monthEndDay = forecast.days.find((d) => d.date === endOfMonth);
+  const endOfMonthFloat = monthEndDay ? monthEndDay.balance : checkingBalance;
 
   const checkingName = checkingAcc ? checkingAcc.name : "Primary Checking";
   const accountLabel = (t) => {
@@ -328,7 +332,12 @@ const getFinancialData = async () => {
     const to = name(t.toAccount, t.toAccountId);
     if (t.type === "INCOME") return to;
     if (t.type === "TRANSFER") {
-      // Transfers always name both accounts, and deleting a card, debt or goal nulls the id,
+      // A statement sync, balance adjustment or interest row changes one account; no money moves
+      // between two, so its empty side isn't Checking or a deleted account
+      if (ONE_SIDED_CATEGORIES.includes(t.category) && Boolean(t.fromAccount) !== Boolean(t.toAccount)) {
+        return (t.fromAccount || t.toAccount).name;
+      }
+      // Other transfers always name both accounts, and deleting a card, debt or goal nulls the id,
       // so a missing one is a deleted account. Its name is usually still in the title.
       if (t.toAccount || t.toAccountId) return `${from} → ${to}`;
       const titled = /^(?:payment for|auto-pay for|contribution to)\s+(.+)$/i.exec(t.title || "");
@@ -417,9 +426,9 @@ const generateCSV = (d) => {
   rows.push(["OVERVIEW", "Cash Flow", "Current Net Cash Flow", `$${d.netFlow.toFixed(2)}`, "Cleared Income minus Cleared Spending"].map(csvEscape).join(","));
   rows.push(["OVERVIEW", "Projections", "Projected Upcoming Income", `$${d.totalProjectedIncome.toFixed(2)}`, `Context only, this month only: ${d.projectedPaychequeDates.join("; ") || "none this month"}. For the next payday use FORECAST NEXT_PAYDAY.`].map(csvEscape).join(","));
   rows.push(["OVERVIEW", "Projections", "Upcoming Unpaid Bills Total", `$${d.upcomingBillsTotal.toFixed(2)}`, "Context only: unpaid bills left this month"].map(csvEscape).join(","));
-  rows.push(["OVERVIEW", "Projections", "Upcoming Bills (From Checking)", `$${d.upcomingCheckingBillsTotal.toFixed(2)}`, "Bills directly deducting liquid cash from Primary Checking"].map(csvEscape).join(","));
-  rows.push(["OVERVIEW", "Projections", "Upcoming Bills (On Credit Cards)", `$${d.upcomingCCBillsTotal.toFixed(2)}`, "Bills charged to credit cards (adds to card balance)"].map(csvEscape).join(","));
-  rows.push(["OVERVIEW", "Projections", "Projected End-of-Month Float", `$${d.endOfMonthFloat.toFixed(2)}`, "Context only, rest of this month. For affordability use FORECAST SAFE_TO_SPEND."].map(csvEscape).join(","));
+  rows.push(["OVERVIEW", "Projections", "Upcoming Bills (From Checking)", `$${d.upcomingCheckingBillsTotal.toFixed(2)}`, "This month's unpaid bills paid from Primary Checking"].map(csvEscape).join(","));
+  rows.push(["OVERVIEW", "Projections", "Upcoming Bills (On Credit Cards)", `$${d.upcomingCCBillsTotal.toFixed(2)}`, "This month's unpaid bills charged to credit cards (adds to card balance)"].map(csvEscape).join(","));
+  rows.push(["OVERVIEW", "Projections", "Projected End-of-Month Float", `$${d.endOfMonthFloat.toFixed(2)}`, "Context only: the forecast's checking balance on the last day of this month, after expected income, bills, card statements and debt payments. For affordability use FORECAST SAFE_TO_SPEND."].map(csvEscape).join(","));
 
   // 3. ACCOUNTS & LIABILITIES
   rows.push([]);
@@ -514,7 +523,7 @@ const generateMarkdown = (d) => {
 - **Current Month Cleared Spending:** $${d.clearedExpenses.toFixed(2)}
 - **Current Net Cash Flow:** $${d.netFlow.toFixed(2)}
 - **Projected Upcoming Income (this month, context only):** $${d.totalProjectedIncome.toFixed(2)} (${d.projectedPaychequeDates.length} paycheques left this month; for the next payday use NEXT_PAYDAY above)
-- **Upcoming Unpaid Bills Total:** $${d.upcomingBillsTotal.toFixed(2)}
+- **Upcoming Unpaid Bills Total (this month):** $${d.upcomingBillsTotal.toFixed(2)}
 - **Projected End-of-Month Float (context only):** $${d.endOfMonthFloat.toFixed(2)}
 
 ---
@@ -586,13 +595,13 @@ ${
 ---
 
 ## 3. Upcoming Unpaid Bills
-- **Total Upcoming Bills:** $${d.upcomingBillsTotal.toFixed(2)}
+- **Total Upcoming Bills (this month):** $${d.upcomingBillsTotal.toFixed(2)}
   - Deducted from Primary Checking: $${d.upcomingCheckingBillsTotal.toFixed(2)}
   - Charged to Credit Cards: $${d.upcomingCCBillsTotal.toFixed(2)}
 
 ${
   d.upcomingBills.length === 0
-    ? "_No upcoming unpaid bills for the rest of this month._"
+    ? "_No upcoming unpaid bills._"
     : d.upcomingBills
         .map((b) => {
           const isCC = b.fromAccount && b.fromAccount.type === "CREDIT_CARD";
@@ -652,7 +661,7 @@ You have continuous access to Maverick's live FinTrack financial data connected 
 
 # Core Principles & Directives
 1. **Mathematical Rigor:** Always reference exact numbers from the FinTrack data (Primary Checking balance, Credit Card balances, APRs, minimum payments, debts, and upcoming bills). Never guess or hallucinate numbers.
-2. **Freshness:** The first row (SNAPSHOT_AT) says when the data was taken, in Toronto time. If it is more than 24 hours old, start your answer with "Data as of <SNAPSHOT_AT>".
+2. **Freshness:** If the Google Sheet has a "FinTrack" tab, read only that tab; another tab can hold old numbers. The first row (SNAPSHOT_AT) says when the data was taken, in Toronto time. If it is more than 24 hours old, start your answer with "Data as of <SNAPSHOT_AT>".
 3. **The Affordability Test ("Can I afford X?"):**
    - Use FORECAST SAFE_TO_SPEND. It is the same number the FinTrack app shows, and it already accounts for upcoming bills, expected income (see ESTIMATED_INCOME_INCLUDED) and the BUFFER until the UNTIL date.
    - NEVER compute your own affordability or "safe float" from balances, bills or income. The OVERVIEW "Projected End-of-Month Float" is context only.
@@ -741,25 +750,30 @@ router.get("/financial-feed.md", async (req, res) => {
   }
 });
 
+// Helper: The no-script option. Sheets refuses NOW() inside IMPORTDATA (any volatile function but
+// TODAY), so the formula is the plain URL and Google decides when it refreshes.
+const buildSheetFormula = (feedUrl) => `=IMPORTDATA("${feedUrl}")`;
+
 // Helper: Generate Apps Script for the Sheet the Gem reads
 const generateAppsScript = (feedUrl) => {
   return `/**
  * FinTrack Auto-Sync Script for Google Sheets
- * - Run installTrigger() once: it refreshes the sheet every hour, even when it's closed.
+ * - Run installTrigger() once: it refreshes the sheet every hour, even when it's closed,
+ *   and each time you open it.
  * - Adds a "FinTrack > 🔄 Refresh Data Now" menu for 1-click sync.
  * - Writes to its own "FinTrack" tab (created if missing); other tabs are left alone.
  * - The first row (SNAPSHOT_AT) is the date and time of the data, in Toronto time.
- * - Bypasses Google formula proxy caching for 100% real-time accuracy.
+ * - A failed refresh keeps the last numbers and shows under Executions in Apps Script.
  */
 function onOpen() {
+  // Only the menu: Google doesn't let this function fetch anything. installTrigger() adds the refresh.
   SpreadsheetApp.getUi()
     .createMenu("FinTrack")
     .addItem("🔄 Refresh Data Now", "refreshFinTrack")
     .addToUi();
-  refreshFinTrack();
 }
 
-// Run once from the Apps Script editor. Replaces any earlier refresh triggers with one hourly trigger.
+// Run once from the Apps Script editor. Replaces any earlier refresh triggers.
 function installTrigger() {
   ScriptApp.getProjectTriggers().forEach(function (trigger) {
     if (trigger.getHandlerFunction() === "refreshFinTrack") {
@@ -767,37 +781,59 @@ function installTrigger() {
     }
   });
   ScriptApp.newTrigger("refreshFinTrack").timeBased().everyHours(1).create();
+  ScriptApp.newTrigger("refreshFinTrack").forSpreadsheet(SpreadsheetApp.getActiveSpreadsheet()).onOpen().create();
   refreshFinTrack();
 }
 
-function refreshFinTrack() {
+// The feed as rows. The server can be asleep or restarting, so it tries 3 times before giving up.
+function fetchFinTrackRows() {
   const url = "${feedUrl}&t=" + new Date().getTime();
-  try {
-    const response = UrlFetchApp.fetch(url, {
-      headers: { "Cache-Control": "no-cache", "Pragma": "no-cache" },
-      muteHttpExceptions: true,
-    });
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
-    if (response.getResponseCode() === 200) {
-      const csvData = Utilities.parseCsv(response.getContentText());
-      // Sections have different widths; setValues needs every row the same length
-      const width = csvData.reduce(function (max, row) { return Math.max(max, row.length); }, 1);
-      const values = csvData.map(function (row) {
-        while (row.length < width) row.push("");
-        return row;
-      });
-      // Its own tab, so the hourly trigger (which has no open tab) writes to the same place
-      // and never clears a tab Maverick uses for something else
-      const sheet = ss.getSheetByName("FinTrack") || ss.insertSheet("FinTrack");
-      sheet.clearContents();
-      sheet.getRange(1, 1, values.length, width).setValues(values);
-      ss.toast("FinTrack numbers synchronized successfully!", "Live Sync", 3);
-    } else {
-      ss.toast("HTTP " + response.getResponseCode() + ": Feed fetch failed.", "Sync Warning", 5);
+  let problem = "";
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    if (attempt > 1) Utilities.sleep(20000);
+    try {
+      const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+      const code = response.getResponseCode();
+      const text = response.getContentText();
+      if (code === 200 && text.indexOf("SNAPSHOT_AT") === 0) return Utilities.parseCsv(text);
+      if (code === 401) throw new Error("the feed key was replaced. Copy the script from FinTrack again.");
+      problem = code === 200 ? "the server sent something else" : "HTTP " + code;
+    } catch (err) {
+      if (err.message.indexOf("feed key") !== -1) throw err;
+      problem = "the server didn't answer";
     }
-  } catch (err) {
-    Logger.log("FinTrack Sync Error: " + err.message);
   }
+  throw new Error(problem + " (tried 3 times)");
+}
+
+function refreshFinTrack() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let rows;
+  try {
+    rows = fetchFinTrackRows();
+  } catch (err) {
+    ss.toast("Kept the last numbers: " + err.message, "FinTrack sync failed", 10);
+    throw new Error("FinTrack sync failed: " + err.message);
+  }
+  // Sections have different widths; setValues needs every row the same length
+  const width = rows.reduce(function (max, row) { return Math.max(max, row.length); }, 1);
+  const values = rows.map(function (row) {
+    while (row.length < width) row.push("");
+    return row;
+  });
+  // Amounts stay numbers; everything else is text, so Sheets can't turn a month into a date
+  const formats = values.map(function (row) {
+    return row.map(function (cell) {
+      if (/^-?[0-9]+[.][0-9]+$/.test(cell)) return "0.00";
+      return /^-?[0-9]+$/.test(cell) ? "0" : "@";
+    });
+  });
+  // Its own tab, so the hourly trigger (which has no open tab) writes to the same place
+  // and never clears a tab Maverick uses for something else
+  const sheet = ss.getSheetByName("FinTrack") || ss.insertSheet("FinTrack");
+  sheet.clearContents();
+  sheet.getRange(1, 1, values.length, width).setNumberFormats(formats).setValues(values);
+  ss.toast("FinTrack numbers synchronized successfully!", "Live Sync", 3);
 }`;
 };
 
@@ -824,7 +860,7 @@ router.get("/gemini-config", authMiddleware, async (req, res) => {
     }
     const feedKey = await getOrCreateFeedToken();
     const feedUrl = `${baseUrl}/api/export/financial-feed.csv?key=${feedKey}`;
-    const sheetFormula = `=IMPORTDATA("${feedUrl}&t=" & TEXT(NOW(), "yyyyMMddhhmm"))`;
+    const sheetFormula = buildSheetFormula(feedUrl);
 
     const data = await getFinancialData();
     const markdown = generateMarkdown(data);
@@ -855,7 +891,7 @@ router.post("/regenerate-key", authMiddleware, async (req, res) => {
     }
     const newKey = await regenerateFeedToken();
     const feedUrl = `${baseUrl}/api/export/financial-feed.csv?key=${newKey}`;
-    const sheetFormula = `=IMPORTDATA("${feedUrl}&t=" & TEXT(NOW(), "yyyyMMddhhmm"))`;
+    const sheetFormula = buildSheetFormula(feedUrl);
     const appsScript = generateAppsScript(feedUrl);
 
     res.json({
