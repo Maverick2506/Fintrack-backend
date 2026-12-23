@@ -48,4 +48,6 @@ module.exports = {
   CASH_ADVANCE_CATEGORY,
   TRANSACTION_CATEGORIES,
   canonicalCategory,
+  paymentCategoryFor,
+  PAYDOWN_CATEGORIES,
 };
