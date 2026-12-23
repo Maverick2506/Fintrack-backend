@@ -2,12 +2,12 @@ const { Account, Transaction, Setting, Budget } = require("../models");
 const { Op } = require("sequelize");
 const { getTodayString } = require("./accountBalanceService");
 const { addCalendarDays, getForecast } = require("./forecastService");
-const { toZonedTime } = require("date-fns-tz");
 const { getCardStatement, getStatementDueDate } = require("./statementService");
 const { shortDate } = require("../utils/shortDate");
 const { takePendingPriceAlerts, formatPriceAlert } = require("./alertService");
 const { buildMonthClose, previousMonthOf, generateCommentary, digestLines } = require("./monthCloseService");
 const { reserveCall, releaseUnanswered } = require("./aiUsageService");
+const { isSunday, buildWeek, weekLines, getWeeklyFocus } = require("./weeklySummaryService");
 const gemini = require("../routes/gemini");
 
 const LOW_BALANCE_WINDOW_DAYS = 14;
@@ -182,8 +182,9 @@ const buildMorningDigest = async (dbTx = null, options = {}) => {
   //    With no income in the forecast, every bill looks like a dip, so say that instead.
   //    Otherwise only a dip soon matters: within LOW_BALANCE_WINDOW_DAYS, or before the next
   //    projected payday if that comes first.
+  let forecast = null;
   try {
-    const forecast = await getForecast(60, dbTx, [], options.todayStr ? { todayStr: options.todayStr } : {});
+    forecast = await getForecast(60, dbTx, [], options.todayStr ? { todayStr: options.todayStr } : {});
     if (forecast.incomeSource === "none") {
       sections.push(noIncomeNote(forecast));
     } else {
@@ -274,29 +275,23 @@ const buildMorningDigest = async (dbTx = null, options = {}) => {
     }
   }
 
-  // 7. Sunday Weekly AI Summary (G16)
-  const torontoNow = toZonedTime(new Date(), "America/Toronto");
-  const isSunday = torontoNow.getDay() === 0;
-  if (isSunday && process.env.GEMINI_API_KEY && sections.length > 0) {
+  // 7. Sundays: last week's spending and the week ahead, with Gemini's focus when it answers
+  const sunday = isSunday(todayStr);
+  if (sunday) {
     try {
-      const { GoogleGenAI } = require("@google/genai");
-      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-      const prompt = `Maverick has received their morning digest with these points:
-${sections.join("\n")}
-Provide a 2-sentence encouraging weekly wrap-up highlighting their top focus for this week. Keep it very punchy and concise. No markdown headers or disclaimers.`;
-      const aiRes = await ai.models.generateContent({
-        model: process.env.GEMINI_MODEL_FAST || "gemini-3.5-flash",
-        contents: prompt,
-        config: {
-          abortSignal: AbortSignal.timeout(6000),
-        },
+      sections.push(...weekLines(await buildWeek(todayStr, forecast, dbTx), showAmounts));
+      const focus = await getWeeklyFocus(sections, {
+        ai: gemini.getAiClient(),
+        generate: gemini.generate,
+        reserveCall,
+        releaseUnanswered,
+        model: gemini.getModels().advice,
+        todayStr,
+        showAmounts,
       });
-      const summaryText = (aiRes.text || "").trim();
-      if (summaryText) {
-        sections.push(`💡 Weekly Focus: ${summaryText}`);
-      }
+      if (focus) sections.push(`💡 Weekly Focus: ${focus}`);
     } catch (err) {
-      console.error("Sunday AI digest summary error:", err.message);
+      console.error("Weekly summary error while building digest:", err);
     }
   }
 
@@ -305,9 +300,10 @@ Provide a 2-sentence encouraging weekly wrap-up highlighting their top focus for
     return null;
   }
 
+  const title = sunday ? "Your weekly summary" : "Your morning summary";
   return {
     date: todayStr,
-    title: isHighPriority ? "Low balance ahead" : "Your morning summary",
+    title: isHighPriority ? "Low balance ahead" : title,
     message: sections.join("\n"),
     priority: isHighPriority ? "high" : "default",
   };
