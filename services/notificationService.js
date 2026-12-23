@@ -3,6 +3,8 @@ const { Op } = require("sequelize");
 const { getTodayString } = require("./accountBalanceService");
 const { addCalendarDays, getForecast } = require("./forecastService");
 const { toZonedTime } = require("date-fns-tz");
+const { getCardStatement, getStatementDueDate } = require("./statementService");
+const { shortDate } = require("../utils/shortDate");
 const { takePendingPriceAlerts, formatPriceAlert } = require("./alertService");
 const { buildMonthClose, previousMonthOf, generateCommentary, digestLines } = require("./monthCloseService");
 const { reserveCall, releaseUnanswered } = require("./aiUsageService");
@@ -45,12 +47,31 @@ const lowBalanceDip = (forecast) => {
 };
 
 /**
- * Builds the morning notification digest for ntfy.
- * Returns { title, message, priority, tags } or null if nothing to report.
+ * A card's next payment: { date, amount, what }, or null when the card has no due date.
+ * With a statement day it is what is left to pay on the statement (its balance, or the planned
+ * payment) on the statement's due date. Without one it is the full balance on the next due day: the
+ * saved due date is the first one, and nothing moves it forward each month.
+ */
+const nextCardPayment = async (card, todayStr, dbTx = null) => {
+  if (!card.dueDate) return null;
+  if (card.statementDay) {
+    const statement = await getCardStatement(card, todayStr, dbTx);
+    if (!statement?.dueDate) return null;
+    const what = statement.plannedPayment === null ? "statement balance" : "planned payment";
+    return { date: statement.dueDate, amount: statement.toPay, what };
+  }
+  const dueDay = Number(String(card.dueDate).split("-")[2]);
+  const date = card.dueDate >= todayStr ? card.dueDate : getStatementDueDate(addCalendarDays(todayStr, -1), dueDay);
+  return { date, amount: parseFloat(card.initialBalance || 0), what: "balance" };
+};
+
+/**
+ * Builds the morning summary the Android app shows as a notification (GET /api/alerts/morning).
+ * Returns { date, title, message, priority } or null if nothing to report.
  *
  * @param {import("sequelize").Transaction|null} [dbTx=null]
  * @param {{ todayStr?: string }} [options] todayStr overrides "today" (America/Toronto) for tests
- * @returns {Promise<{ title: string, message: string, priority: string, tags: string } | null>}
+ * @returns {Promise<{ date: string, title: string, message: string, priority: "high"|"default" } | null>}
  */
 const buildMorningDigest = async (dbTx = null, options = {}) => {
   // options.todayStr overrides "today" (America/Toronto) so tests can use fixed dates
@@ -89,38 +110,34 @@ const buildMorningDigest = async (dbTx = null, options = {}) => {
         `📅 Bills Due (Next 3 Days): ${dueBills.length} bill(s) totaling $${totalBillsAmt.toFixed(2)}`
       );
       for (const bill of dueBills) {
-        sections.push(`  • ${bill.title}: $${parseFloat(bill.amount).toFixed(2)} (due ${bill.date})`);
+        sections.push(`  • ${bill.title}: $${parseFloat(bill.amount).toFixed(2)} (due ${shortDate(bill.date)})`);
       }
     } else {
       sections.push(`📅 Bills Due (Next 3 Days): ${dueBills.length} bill(s) due`);
     }
   }
 
-  // 3. Cards with due date in next 5 days
-  const dueCards = await Account.findAll({
-    where: {
-      type: "CREDIT_CARD",
-      isActive: { [Op.ne]: false },
-      dueDate: {
-        [Op.gte]: todayStr,
-        [Op.lte]: fiveDaysAhead,
-      },
-    },
+  // 3. Cards with a payment due in the next 5 days and something left to pay
+  const cards = await Account.findAll({
+    where: { type: "CREDIT_CARD", isActive: { [Op.ne]: false }, dueDate: { [Op.ne]: null } },
+    order: [["createdAt", "ASC"]],
     transaction: dbTx,
   });
+  const dueCards = [];
+  for (const card of cards) {
+    const payment = await nextCardPayment(card, todayStr, dbTx);
+    if (payment && payment.amount > 0 && payment.date >= todayStr && payment.date <= fiveDaysAhead) {
+      dueCards.push({ name: card.name, ...payment });
+    }
+  }
 
-  const cardsWithBalance = dueCards.filter(
-    (c) => parseFloat(c.initialBalance || 0) > 0
-  );
-
-  if (cardsWithBalance.length > 0) {
+  if (dueCards.length > 0) {
     sections.push(`💳 Credit Cards Due (Next 5 Days):`);
-    for (const card of cardsWithBalance) {
-      const bal = parseFloat(card.initialBalance || 0);
+    for (const card of dueCards) {
       if (showAmounts) {
-        sections.push(`  • ${card.name}: $${bal.toFixed(2)} balance (due ${card.dueDate})`);
+        sections.push(`  • ${card.name}: $${card.amount.toFixed(2)} ${card.what} (due ${shortDate(card.date)})`);
       } else {
-        sections.push(`  • ${card.name} payment due on ${card.dueDate}`);
+        sections.push(`  • ${card.name} payment due on ${shortDate(card.date)}`);
       }
     }
   }
@@ -183,11 +200,11 @@ const buildMorningDigest = async (dbTx = null, options = {}) => {
         isHighPriority = true;
         if (showAmounts) {
           sections.push(
-            `⚠️ Low Balance Alert: Lowest projected balance is $${lowest.balance.toFixed(2)} on ${lowest.date} (below $${forecast.buffer.toFixed(2)} buffer). Safe to spend is $${forecast.safeToSpend.toFixed(2)}.`
+            `⚠️ Low Balance Alert: Lowest projected balance is $${lowest.balance.toFixed(2)} on ${shortDate(lowest.date)} (below $${forecast.buffer.toFixed(2)} buffer). Safe to spend is $${forecast.safeToSpend.toFixed(2)}.`
           );
         } else {
           sections.push(
-            `⚠️ Low Balance Alert: Projected checking balance dips below buffer on ${lowest.date}.`
+            `⚠️ Low Balance Alert: Projected checking balance dips below buffer on ${shortDate(lowest.date)}.`
           );
         }
       }
@@ -288,18 +305,11 @@ Provide a 2-sentence encouraging weekly wrap-up highlighting their top focus for
     return null;
   }
 
-  const title = isHighPriority
-    ? `⚠️ FinTrack Alert · Action Needed`
-    : `FinTrack Morning Digest · ${todayStr}`;
-  const message = sections.join("\n");
-  const priority = isHighPriority ? "high" : "default";
-  const tags = isHighPriority ? "warning,money_with_wings" : "calendar,clipboard";
-
   return {
-    title,
-    message,
-    priority,
-    tags,
+    date: todayStr,
+    title: isHighPriority ? "Low balance ahead" : "Your morning summary",
+    message: sections.join("\n"),
+    priority: isHighPriority ? "high" : "default",
   };
 };
 
@@ -309,5 +319,6 @@ module.exports = {
   PAY_OVERRIDE_NOTIFIED_KEY,
   noIncomeNote,
   lowBalanceDip,
+  nextCardPayment,
   buildMorningDigest,
 };

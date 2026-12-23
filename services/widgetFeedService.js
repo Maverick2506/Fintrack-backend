@@ -5,6 +5,7 @@ const { Account, Transaction, Budget, Setting } = require("../models");
 const { getForecast } = require("./forecastService");
 const { getClearedMonthTotals, monthRange } = require("./trendsService");
 const { getCardStatement } = require("./statementService");
+const { shortDate } = require("../utils/shortDate");
 const { getSinkingFunds } = require("./sinkingFundService");
 const { usesArchivedAccount } = require("./accountArchiveService");
 
@@ -55,13 +56,6 @@ const widgetMoney = (n) => {
   const whole = Math.round(Number(n) || 0);
   const text = `$${Math.abs(whole).toLocaleString("en-US")}`;
   return whole < 0 ? `-${text}` : text;
-};
-
-/** "2026-11-03" -> "Nov 3" */
-const shortDate = (dateStr) => {
-  if (!dateStr) return "";
-  const [y, m, d] = String(dateStr).slice(0, 10).split("-").map(Number);
-  return new Date(Date.UTC(y, m - 1, d)).toLocaleString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 };
 
 /** Toronto time as "Oct 28, 9:14 am" */

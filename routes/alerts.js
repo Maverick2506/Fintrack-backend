@@ -5,6 +5,7 @@ const { validateBody, validateIdParam, schemas } = require("../middleware/valida
 const { asyncHandler } = require("../middleware/errorHandler");
 const { getTodayString } = require("../services/accountBalanceService");
 const { createRecurringExpenses } = require("./recurring");
+const { buildMorningDigest } = require("../services/notificationService");
 const {
   findSubscriptionSuggestions,
   acceptSubscriptionSuggestion,
@@ -14,6 +15,17 @@ const {
 const router = express.Router();
 router.param("id", validateIdParam);
 router.use(authMiddleware);
+
+// GET /api/alerts/morning: the daily summary the Android app shows as a notification (bills and card
+// payments due, low balance, price changes, budgets, month close). 204 when there is nothing to report.
+router.get(
+  "/morning",
+  asyncHandler(async (req, res) => {
+    const summary = await buildMorningDigest();
+    if (!summary) return res.status(204).send();
+    res.json(summary);
+  })
+);
 
 const NOT_FOUND = { error: "That suggestion is no longer available." };
 

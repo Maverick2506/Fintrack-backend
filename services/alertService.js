@@ -27,7 +27,7 @@ const withinPct = (a, b, pct) => b > 0 && Math.abs(a - b) / b <= pct;
 // (the same comparison as the Subscriptions page, subscriptionService priceChange), and the three
 // paid amounts before it were steady (within ±2%), so a bill that varies (hydro) never alerts. The nightly job
 // records each change once, keyed by series and charge (Setting price_alert:<seriesId> = row id), and
-// queues it for the morning digest (Setting price_alerts_pending), which sends it to ntfy once.
+// queues it for the morning digest (Setting price_alerts_pending), which shows it on one day.
 // ---------------------------------------------------------------------------------------------------
 const PRICE_CHANGE_PCT = 0.05;
 // A change older than this when first seen (the first run after deploy) is history, not news
