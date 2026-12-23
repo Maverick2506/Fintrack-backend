@@ -29,7 +29,7 @@ const { usesArchivedAccount } = require("../services/accountArchiveService");
 const { setBalanceAnchor } = require("../services/balanceAnchorService");
 const { getClearedMonthTotals } = require("../services/trendsService");
 const { getSinkingFunds } = require("../services/sinkingFundService");
-const { getManualDebtPaymentsBetween } = require("../services/forecastService");
+const { getForecast, getManualDebtPaymentsBetween, getUpcomingUntil } = require("../services/forecastService");
 
 router.get(
   "/dashboard",
@@ -56,14 +56,19 @@ router.get(
     const cashFlowEndOfMonth = isCurrentMonth ? todayStr : endOfMonth;
     const upcomingStartDate = isCurrentMonth ? todayStr : startOfMonth;
 
-    // Upcoming bills strictly for the active month (never leaks expenses from future months)
+    // This month's Upcoming runs from today to the next payday, even when that payday is next month
+    // (the same payday Safe to Spend uses). Any other month lists its own bills, start to end.
+    const forecast = isCurrentMonth ? await getForecast(60, null, [], { todayStr }) : null;
+    const upcomingUntil = isCurrentMonth ? getUpcomingUntil(todayStr, forecast.nextPayday) : null;
+    const upcomingEndDate = upcomingUntil || endOfMonth;
+
     const upcomingBillsQuery = isPastMonth
       ? Promise.resolve([])
       : Transaction.findAll({
           where: {
             type: { [Op.in]: ["EXPENSE", "TRANSFER"] },
             isCleared: false,
-            date: { [Op.between]: [upcomingStartDate, endOfMonth] },
+            date: { [Op.between]: [upcomingStartDate, upcomingEndDate] },
           },
           order: [["date", "ASC"]],
           include: [
@@ -186,7 +191,12 @@ router.get(
     // bills (an overdue one is due today). Payments a recurring transfer covers are not offered.
     const upcomingDebtPayments = isPastMonth
       ? []
-      : await getManualDebtPaymentsBetween({ todayStr, fromStr: upcomingStartDate, toStr: endOfMonth });
+      : await getManualDebtPaymentsBetween({
+          todayStr,
+          fromStr: upcomingStartDate,
+          toStr: upcomingEndDate,
+          forecast,
+        });
 
     const spendingSummary = (spendingByCategoryRaw || []).map((item) => ({
       name: item.category,
@@ -211,6 +221,8 @@ router.get(
       },
       upcomingBills: upcomingBills.filter((b) => !usesArchivedAccount(b)),
       upcomingDebtPayments,
+      // The last day the two lists above cover for the current month; null for any other month
+      upcomingUntil,
       debtSummary,
       savingsSummary,
       creditCardSummary,

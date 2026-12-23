@@ -706,8 +706,8 @@ async function runTestSuite() {
     headers: authHeaders,
   });
 
-  // 8. Upcoming Bills Scope (Only Current Month)
-  console.log("\n--- Suite 8: Upcoming Bills Scope (Month-Bounded) ---");
+  // 8. Upcoming Bills Scope (today to the next payday; Suite 80 covers the exact limit)
+  console.log("\n--- Suite 8: Upcoming Bills Scope ---");
   const nextMonthExpRes = await request({
     hostname: "localhost",
     port: 8000,
@@ -733,7 +733,7 @@ async function runTestSuite() {
   });
   const currentUpcoming = currentDashRes.body?.upcomingBills || [];
   const foundFarFuture = currentUpcoming.some((b) => b.id === farFutureId);
-  assert(!foundFarFuture, "Future-month expense is excluded from current month upcomingBills");
+  assert(!foundFarFuture, "A far-future expense is excluded from the current month's upcomingBills");
 
   await request({
     hostname: "localhost",
@@ -10790,15 +10790,12 @@ async function runTestSuite() {
   const s72Dash = (await s72Send("GET", `/api/dashboard?year=${s72Y}&month=${s72M}`)).body || {};
   const s72DashLive = (s72Dash.upcomingDebtPayments || []).find((p) => p.debtId === s72Live.id);
   const s72DashOverdue = (s72Dash.upcomingDebtPayments || []).find((p) => p.debtId === s72Overdue.id);
-  if (s72Tomorrow.slice(0, 7) === s72RealToday.slice(0, 7)) {
-    assert(
-      s72DashLive && s72DashLive.title === "Suite72 Live payment" && s72DashLive.amount === 75 && s72DashLive.date === s72Tomorrow &&
-        s72DashLive.overdue === false && s72DashLive.minimumPayment === 75 && s72DashLive.balance === 400,
-      `Dashboard Upcoming Bills lists the next manual payment (got ${JSON.stringify(s72DashLive)})`
-    );
-  } else {
-    assert(!s72DashLive, "A manual payment next month isn't in this month's Upcoming Bills");
-  }
+  // Tomorrow is always inside the window (it ends on the next payday), on the last day of a month too
+  assert(
+    s72DashLive && s72DashLive.title === "Suite72 Live payment" && s72DashLive.amount === 75 && s72DashLive.date === s72Tomorrow &&
+      s72DashLive.overdue === false && s72DashLive.minimumPayment === 75 && s72DashLive.balance === 400,
+    `Dashboard Upcoming Bills lists the next manual payment (got ${JSON.stringify(s72DashLive)})`
+  );
   assert(
     s72DashOverdue && s72DashOverdue.overdue === true && s72DashOverdue.date === s72RealToday && s72DashOverdue.dueDate === getTorontoOffsetDate(-1),
     `An overdue manual payment is listed for today with the overdue flag (got ${JSON.stringify(s72DashOverdue)})`
@@ -11347,6 +11344,81 @@ async function runTestSuite() {
   assert(s79Run("onOpen", [s79Feed]).fetches === 0, "onOpen only adds the menu (Google blocks fetches in it)");
   await Transaction.destroy({ where: { title: { [Op.like]: "%Suite79%" } }, force: true });
   await s79Card.destroy({ force: true });
+
+  // --- Suite 80: Upcoming Bills stop at the next payday, even when it is next month ---
+  console.log("\n--- Suite 80: Upcoming Bills run from today to the next payday ---");
+  const { getUpcomingUntil: s80Until } = require("../services/forecastService");
+  assert(s80Until("2026-12-23", "2027-01-07") === "2027-01-07", "The window ends on the payday, into the next month and year");
+  assert(s80Until("2026-12-23", null) === "2027-01-06", "No payday known: two weeks");
+  assert(
+    s80Until("2026-12-23", "2026-12-23") === "2027-01-06" && s80Until("2026-12-23", "2026-12-20") === "2027-01-06",
+    "A payday that is today or past doesn't end the window"
+  );
+
+  // No income and no pay settings, so the payday is only the one this suite adds; put back in Cleanup
+  const s80PayKeys = ["pay_title", "expected_pay", "forecast_estimate_income"];
+  const s80Settings = (await Setting.findAll({ where: { key: s80PayKeys } })).map((row) => row.toJSON());
+  await Setting.destroy({ where: { key: s80PayKeys } });
+  const s80Parked = (await Transaction.findAll({ where: { type: "INCOME" } })).map((t) => t.id);
+  await Transaction.update({ type: "TRANSFER" }, { where: { id: s80Parked } });
+
+  const s80Checking = await Account.findOne({ where: { type: "CHECKING", name: "Primary Checking" } });
+  const s80Payday = getTorontoOffsetDate(20);
+  const s80Add = (title, offset, extra = {}) =>
+    Transaction.create({ title: `Suite80 ${title}`, amount: 25, date: getTorontoOffsetDate(offset), type: "EXPENSE", category: "Subscription", isCleared: false, fromAccountId: s80Checking.id, ...extra });
+  await s80Add("Today", 0);
+  await s80Add("Soon", 13);
+  await s80Add("On payday", 20);
+  await s80Add("Day after", 21);
+  await s80Add("Yearly", 173, { recurrence: "yearly" });
+  await s80Add("Paid already", 3, { isCleared: true });
+  const s80Debt = (offset, name) =>
+    Account.create({ name: `Suite80 ${name}`, type: "DEBT", initialBalance: 400, targetAmount: 400, minimumPayment: 40, dueDate: getTorontoOffsetDate(offset), dueDay: parseInt(getTorontoOffsetDate(offset).slice(8), 10) });
+  const s80Debts = [await s80Debt(19, "Loan before payday"), await s80Debt(22, "Loan after payday")];
+
+  const s80Dash = async (query = "") => (await s33("GET", `/api/dashboard${query}`)).body || {};
+  const s80Titles = (dash) => (dash.upcomingBills || []).map((b) => b.title).filter((t) => t.startsWith("Suite80 ")).map((t) => t.slice(8)).join(",");
+  const s80DebtNames = (dash) => (dash.upcomingDebtPayments || []).map((p) => p.name).filter((n) => n.startsWith("Suite80 ")).map((n) => n.slice(8)).join(",");
+
+  const s80NoPay = await s80Dash();
+  assert(
+    s80NoPay.upcomingUntil === getTorontoOffsetDate(14) && s80Titles(s80NoPay) === "Today,Soon" && s80DebtNames(s80NoPay) === "",
+    `With no payday known the list covers two weeks (got until ${s80NoPay.upcomingUntil}: ${s80Titles(s80NoPay)}; debts ${s80DebtNames(s80NoPay)})`
+  );
+
+  await s80Add("Paycheque", 20, { type: "INCOME", category: "Income", amount: 1500, fromAccountId: null, toAccountId: s80Checking.id });
+  const s80Now = await s80Dash();
+  const s80Forecast = (await s33("GET", "/api/forecast?days=60")).body;
+  assert(
+    s80Now.upcomingUntil === s80Payday && s80Forecast.nextPayday === s80Payday,
+    `The list ends on the payday Safe to Spend uses (got ${s80Now.upcomingUntil}, forecast ${s80Forecast.nextPayday})`
+  );
+  assert(
+    s80Titles(s80Now) === "Today,Soon,On payday",
+    `Bills up to and on the payday are listed, soonest first; later and yearly ones aren't (got ${s80Titles(s80Now)})`
+  );
+  assert(
+    s80DebtNames(s80Now) === "Loan before payday",
+    `Debt payments follow the same limit (got ${s80DebtNames(s80Now)})`
+  );
+
+  // Another month still lists its own bills from start to end
+  const [s80Y, s80M] = getTorontoMonthStart(7).split("-").map(Number);
+  await s80Add("Other month start", 0, { date: getTorontoMonthStart(7) });
+  await s80Add("Other month end", 0, { date: `${getTorontoMonthStart(7).slice(0, 8)}28` });
+  const s80Other = await s80Dash(`?year=${s80Y}&month=${s80M}`);
+  const s80Past = await s80Dash(`?year=${s80Y - 2}&month=${s80M}`);
+  assert(
+    s80Other.upcomingUntil === null && /^Other month start,(Yearly,)?Other month end$/.test(s80Titles(s80Other)),
+    `A future month lists its whole month (got until ${s80Other.upcomingUntil}: ${s80Titles(s80Other)})`
+  );
+  assert(s80Past.upcomingUntil === null && s80Past.upcomingBills?.length === 0, "A past month lists no upcoming bills");
+
+  // Cleanup
+  await Transaction.destroy({ where: { title: { [Op.like]: "Suite80 %" } }, force: true });
+  for (const debt of s80Debts) await debt.destroy();
+  await Transaction.update({ type: "INCOME" }, { where: { id: s80Parked } });
+  for (const row of s80Settings) await Setting.upsert(row);
 
   // --- Suite 76: Sign out all devices (token_version in the JWT). Runs last: it signs out the suite's token ---
   console.log("\n--- Suite 76: Sign out all devices: older tokens get 401, a new login works, feed and widget keys keep working ---");

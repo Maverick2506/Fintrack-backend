@@ -241,10 +241,14 @@ const projectManualDebt = async (
  * between fromStr and toStr. An overdue payment is dated today.
  * Returns [{ debtId, name, title, dueDate, date, amount, overdue, balance, minimumPayment }].
  */
-const getManualDebtPaymentsBetween = async ({ todayStr, fromStr, toStr, dbTx = null }) => {
+const getManualDebtPaymentsBetween = async ({ todayStr, fromStr, toStr, dbTx = null, forecast: given = null }) => {
   if (toStr < todayStr) return [];
   const horizon = Math.min(dayDiff(toStr, todayStr) + 1, 365);
-  const forecast = await getForecast(horizon, dbTx, [], { todayStr });
+  // A caller that already has a forecast from today reaching toStr passes it, so it isn't built twice
+  const forecast =
+    given && given.today === todayStr && given.days.length >= horizon
+      ? given
+      : await getForecast(horizon, dbTx, [], { todayStr });
   const debts = await Account.findAll({
     where: { id: { [Op.in]: (forecast.debts || []).filter((d) => d.manual).map((d) => d.id) } },
     transaction: dbTx,
@@ -275,6 +279,16 @@ const getManualDebtPaymentsBetween = async ({ todayStr, fromStr, toStr, dbTx = n
   }
   return rows;
 };
+
+// How far Upcoming reaches when no payday is known: one two-week pay period
+const UPCOMING_FALLBACK_DAYS = 14;
+
+/**
+ * The last day "Upcoming" lists: the next payday itself, or two weeks from today when no payday is
+ * known. The website (src/utils/upcomingWindow.js) and the Android app follow the same rule.
+ */
+const getUpcomingUntil = (todayStr, nextPayday) =>
+  nextPayday && nextPayday > todayStr ? nextPayday : addCalendarDays(todayStr, UPCOMING_FALLBACK_DAYS);
 
 const manualDebtTitle = (name) => `${name} payment`;
 
@@ -950,6 +964,7 @@ module.exports = {
   getForecast,
   getForecastIncome,
   getManualDebtPaymentsBetween,
+  getUpcomingUntil,
   isManualDebt,
   addCalendarDays,
 };
