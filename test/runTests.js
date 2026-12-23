@@ -35,12 +35,13 @@ const FUTURE_YEAR = (() => {
   return y;
 })();
 // On the 1st every digest also carries last month's close ("🗓️ October 2026 close:" and its "  " lines).
-// Tests that check what else a digest says drop that section, so they mean the same on the 1st.
+// On Sundays it carries the week ("📆 Your Week:"), in the same form.
+// Tests that check what else a digest says drop those sections, so they mean the same on any day.
 const withoutMonthClose = (message) => {
   const kept = [];
   let inClose = false;
   for (const line of String(message || "").split("\n")) {
-    if (/^🗓️ .* close:$/.test(line)) inClose = true;
+    if (/^(🗓️ .* close|📆 Your Week):$/.test(line)) inClose = true;
     else if (!(inClose && line.startsWith("  "))) {
       inClose = false;
       kept.push(line);
@@ -11536,7 +11537,7 @@ async function runTestSuite() {
   assert(
     s82Live.status === 200 && Object.keys(s82Live.body).sort().join() === "date,message,priority,title" &&
       s82Live.body.date === getTorontoToday() && ["high", "default"].includes(s82Live.body.priority) &&
-      s82Live.body.title === (s82Live.body.priority === "high" ? "Low balance ahead" : "Your morning summary") &&
+      (s82Live.body.priority === "high" ? s82Live.body.title === "Low balance ahead" : /^Your (morning|weekly) summary$/.test(s82Live.body.title)) &&
       s82Live.body.message.includes("Suite82 Bill: $12.50"),
     `GET /api/alerts/morning gives the app today's date, a title, the text and a priority (got ${JSON.stringify(s82Live.body)})`
   );
@@ -11591,6 +11592,114 @@ async function runTestSuite() {
   // Cleanup
   await s82Payment.destroy({ force: true });
   await Account.destroy({ where: { id: s82Cards.map((c) => c.id) } });
+
+  // --- Suite 83: The weekly summary comes every Sunday (also with nothing due and without Gemini) ---
+  console.log("\n--- Suite 83: Weekly summary on Sundays ---");
+  const { buildMorningDigest: s83Digest } = require("../services/notificationService");
+  const { weekLines: s83Lines, FOCUS_KEY: s83FocusKey } = require("../services/weeklySummaryService");
+  const s83Gemini = require("../routes/gemini");
+  const { AiUsage: s83AiUsage } = require("../models");
+  const s83Sunday = "2023-07-09"; // a fixed Sunday long before the other test data
+  // The "Your Week" lines of a summary, without what else that day says
+  const s83Week = (digest) => {
+    const lines = (digest?.message || "").split("\n");
+    const start = lines.indexOf("📆 Your Week:");
+    if (start < 0) return [];
+    const end = lines.findIndex((line, i) => i > start && !line.startsWith("  "));
+    return lines.slice(start + 1, end < 0 ? undefined : end).map((line) => line.trim());
+  };
+  await Setting.destroy({ where: { key: s83FocusKey } });
+
+  const s83Quiet = await s83Digest(null, { todayStr: s83Sunday });
+  assert(
+    s83Quiet?.title === "Your weekly summary" && s83Quiet.date === s83Sunday && !s83Quiet.message.includes("Weekly Focus") &&
+      s83Week(s83Quiet).join("|") === "• No spending (Jul 2 – Jul 8)|• No bills in the next 7 days",
+    `A quiet Sunday still gets its weekly summary, without Gemini (got ${JSON.stringify(s83Quiet)})`
+  );
+  const s83Others = [await s83Digest(null, { todayStr: "2023-07-08" }), await s83Digest(null, { todayStr: "2023-07-10" })];
+  assert(
+    s83Others.every((d) => s83Week(d).length === 0 && !(d?.message || "").includes("Your Week") && d?.title !== "Your weekly summary"),
+    `Saturday and Monday have no weekly part (got ${JSON.stringify(s83Others.map((d) => d?.message || null))})`
+  );
+
+  // Last week is Sun Jul 2 to Sat Jul 8; the week before crosses a month end (Jun 25 to Jul 1)
+  const s83Row = (title, amount, date, extra = {}) =>
+    Transaction.create({ title: `Suite83 ${title}`, amount, date, type: "EXPENSE", category: "S83 Food", isCleared: true, ...extra });
+  await s83Row("first day", 60, "2023-07-02");
+  await s83Row("last day", 40, "2023-07-08", { category: "S83 Fun" });
+  await s83Row("refund", -10, "2023-07-05", { category: "S83 Fun" });
+  await s83Row("small", 5, "2023-07-06", { category: "S83 Other" });
+  await s83Row("transfer", 500, "2023-07-04", { type: "TRANSFER", category: "Savings" });
+  await s83Row("today", 900, s83Sunday);
+  await s83Row("before, June", 100, "2023-06-25");
+  await s83Row("before, July", 50, "2023-07-01");
+  await s83Row("too old", 700, "2023-06-24");
+  await s83Row("bill today", 20, s83Sunday, { isCleared: false });
+  await s83Row("bill Saturday", 30, "2023-07-15", { isCleared: false });
+  await s83Row("bill next Sunday", 1000, "2023-07-16", { isCleared: false });
+  const s83Busy = await s83Digest(null, { todayStr: s83Sunday });
+  assert(
+    s83Week(s83Busy).join("|") ===
+      "• Spent $95.00 (Jul 2 – Jul 8), $55.00 less than the week before|• Most went to S83 Food $60.00 and S83 Fun $30.00|• Next 7 days: 2 bills totaling $50.00",
+    `Last week's spending, its top categories and the next 7 days' bills (got ${JSON.stringify(s83Week(s83Busy))})`
+  );
+  await Setting.upsert({ key: "NOTIFY_DETAIL", value: "counts" });
+  const s83Counts = s83Week(await s83Digest(null, { todayStr: s83Sunday }));
+  await Setting.destroy({ where: { key: "NOTIFY_DETAIL" } });
+  assert(
+    s83Counts.join("|") === "• Spent less than the week before (Jul 2 – Jul 8)|• Most went to S83 Food and S83 Fun|• Next 7 days: 2 bills",
+    `With amounts hidden the weekly part shows none (got ${JSON.stringify(s83Counts)})`
+  );
+  const s83Plain = { from: "2023-07-02", to: "2023-07-08", topCategories: [], bills: { count: 1, total: 12 }, safeToSpend: 39.22, nextPayday: "2023-07-12" };
+  const s83Same = s83Lines({ ...s83Plain, spent: 80, previousSpent: 80 }, true);
+  assert(
+    s83Same.includes("  • Safe to spend: $39.22 until Jul 12") && s83Same.includes("  • Next 7 days: 1 bill totaling $12.00") &&
+      s83Same.includes("  • Spent $80.00 (Jul 2 – Jul 8), the same as the week before") &&
+      !s83Lines({ ...s83Plain, spent: 80, previousSpent: 10 }, false).join().includes("$") &&
+      !s83Lines({ ...s83Plain, spent: 80, previousSpent: 10, safeToSpend: null }, true).join().includes("Safe to spend"),
+    `Safe to Spend is included when the forecast has income (got ${JSON.stringify(s83Same)})`
+  );
+
+  // Gemini's focus: asked once a Sunday; when it fails the facts still come and the call is given back
+  let s83Calls = 0;
+  let s83Prompt = "";
+  let s83Fail = false;
+  const s83CallsUsed = async () => (await s83AiUsage.findOne({ where: { date: s83Sunday } }))?.calls || 0;
+  s83Gemini.setAiClientForTests({
+    models: {
+      generateContent: async (params) => {
+        s83Calls++;
+        s83Prompt = String(params.contents);
+        if (s83Fail) throw new Error("no answer");
+        return { text: "Great week.\nKeep food low." };
+      },
+    },
+  });
+  try {
+    s83Fail = true;
+    const s83Failed = await s83Digest(null, { todayStr: s83Sunday });
+    assert(
+      s83Calls === 1 && s83Week(s83Failed).length === 3 && !s83Failed.message.includes("Weekly Focus") && (await s83CallsUsed()) === 0,
+      `When Gemini fails the weekly facts still come, and the call isn't counted (got ${JSON.stringify(s83Failed?.message)})`
+    );
+    s83Fail = false;
+    const s83First = await s83Digest(null, { todayStr: s83Sunday });
+    const s83Again = await s83Digest(null, { todayStr: s83Sunday });
+    assert(
+      s83First.message.endsWith("\n💡 Weekly Focus: Great week. Keep food low.") && s83Again.message === s83First.message &&
+        s83Calls === 2 && s83Prompt.includes("Spent $95.00") && (await s83CallsUsed()) === 1,
+      `The focus is written once and reused when the summary is opened again (got ${s83Calls} calls, ${JSON.stringify(s83Again?.message)})`
+    );
+    await s83Digest(null, { todayStr: "2023-07-16" });
+    assert(s83Calls === 3, `The next Sunday gets a new focus (got ${s83Calls} calls)`);
+  } finally {
+    s83Gemini.setAiClientForTests(null);
+  }
+
+  // Cleanup
+  await Transaction.destroy({ where: { title: { [Op.like]: "Suite83 %" } }, force: true });
+  await Setting.destroy({ where: { key: s83FocusKey } });
+  await s83AiUsage.destroy({ where: { date: [s83Sunday, "2023-07-16"] } });
 
   // --- Suite 76: Sign out all devices (token_version in the JWT). Runs last: it signs out the suite's token ---
   console.log("\n--- Suite 76: Sign out all devices: older tokens get 401, a new login works, feed and widget keys keep working ---");
