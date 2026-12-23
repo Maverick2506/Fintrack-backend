@@ -186,7 +186,6 @@ async function runTestSuite() {
     /^\/api\/health/,
     /^\/api\/auth\/login/,
     /^\/api\/cron/,
-    /^\/api\/digest/,
     /^\/api\/daily-check/,
     // Only the key-protected feeds; the rest of /api/export (config, regenerate, settings) needs a login
     /^\/api\/export\/(financial-feed\.csv|financial-feed\.md|widget\.json)$/,
@@ -3696,13 +3695,12 @@ async function runTestSuite() {
   const unauthDigestRes = await request({
     hostname: "localhost",
     port: 8000,
-    path: "/api/cron/digest",
+    path: "/api/alerts/morning",
     method: "GET",
     headers: { Authorization: "Bearer invalid_secret_token" },
   });
-  assert(unauthDigestRes.status === 401, "GET /api/cron/digest rejects unauthenticated request with HTTP 401");
+  assert(unauthDigestRes.status === 401, "GET /api/alerts/morning rejects unauthenticated request with HTTP 401");
 
-  // Helper for cron auth
   const cronHeaders = authHeaders;
 
   // 2. Returns 204 when clean / nothing to report
@@ -3730,11 +3728,11 @@ async function runTestSuite() {
   const emptyDigestRes = await request({
     hostname: "localhost",
     port: 8000,
-    path: "/api/cron/digest",
+    path: "/api/alerts/morning",
     method: "GET",
     headers: cronHeaders,
   });
-  assert(digestHasNothingElse(emptyDigestRes), "GET /api/cron/digest returns HTTP 204 when there is nothing to report (on the 1st, only last month's close)");
+  assert(digestHasNothingElse(emptyDigestRes), "GET /api/alerts/morning returns HTTP 204 when there is nothing to report (on the 1st, only last month's close)");
 
   // 3. Verify 3-day boundary: Bill on Day 4 is excluded (returns 204), Bill on Day 3 is included (returns 200)
   const d3Str = getTorontoOffsetDate(3);
@@ -3756,7 +3754,7 @@ async function runTestSuite() {
   const digestWithDay4Res = await request({
     hostname: "localhost",
     port: 8000,
-    path: "/api/cron/digest",
+    path: "/api/alerts/morning",
     method: "GET",
     headers: cronHeaders,
   });
@@ -3778,7 +3776,7 @@ async function runTestSuite() {
   const digestWithDay3Res = await request({
     hostname: "localhost",
     port: 8000,
-    path: "/api/cron/digest",
+    path: "/api/alerts/morning",
     method: "GET",
     headers: cronHeaders,
   });
@@ -3809,7 +3807,7 @@ async function runTestSuite() {
   const lowBalDigestRes = await request({
     hostname: "localhost",
     port: 8000,
-    path: "/api/cron/digest",
+    path: "/api/alerts/morning",
     method: "GET",
     headers: cronHeaders,
   });
@@ -3822,7 +3820,7 @@ async function runTestSuite() {
   const countsDigestRes = await request({
     hostname: "localhost",
     port: 8000,
-    path: "/api/cron/digest",
+    path: "/api/alerts/morning",
     method: "GET",
     headers: cronHeaders,
   });
@@ -7561,10 +7559,11 @@ async function runTestSuite() {
     s46F9.lowestPoint.date === getTorontoOffsetDate(40) && s46F9.lowestPoint.balance < 0 && !(s46D2?.message || "").includes("Low Balance Alert"),
     `A dip 40 days out raises no alert (lowest ${s46F9.lowestPoint.balance} on ${s46F9.lowestPoint.date})`
   );
+  const { shortDate: s46ShortDate } = require("../utils/shortDate");
   await s46Bill("Suite46 Near Bill", 600, 5);
   const s46D3 = await s46Digest();
   assert(
-    s46D3?.priority === "high" && s46D3.message.includes(`Low Balance Alert: Lowest projected balance is`) && s46D3.message.includes(getTorontoOffsetDate(5)),
+    s46D3?.priority === "high" && s46D3.message.includes(`Low Balance Alert: Lowest projected balance is`) && s46D3.message.includes(`on ${s46ShortDate(getTorontoOffsetDate(5))} (below`),
     `A dip in 5 days, before the next payday, raises the alert (got ${s46D3?.message})`
   );
   await s46Clear();
@@ -8743,7 +8742,7 @@ async function runTestSuite() {
     s56Msg(s56D1).includes("Suite56 Netflix $16.49 → $18.99") && !s56Msg(s56D1).includes("Hydro") &&
       s56Msg(s56D2).includes("Suite56 Netflix $16.49 → $18.99") &&
       !s56Msg(s56D2b).includes("Suite56 Netflix"),
-    `The digest (sent to ntfy) says "Suite56 Netflix $16.49 → $18.99" on one day: a retry that day repeats it, ` +
+    `The digest says "Suite56 Netflix $16.49 → $18.99" on one day: a retry that day repeats it, ` +
       `the next day's digest doesn't (got ${JSON.stringify(s56D1?.message)})`
   );
   const s56Run2 = await s56Sweep({ todayStr: s56Today });
@@ -11523,6 +11522,75 @@ async function runTestSuite() {
   await Transaction.destroy({ where: { title: { [Op.like]: "Suite81 %" } }, force: true });
   await Account.destroy({ where: { id: s81Card.id } });
   await s81Checking.update({ initialBalance: s81CheckingBefore });
+
+  // --- Suite 82: The morning summary for the Android app (replaces the ntfy digest) ---
+  console.log("\n--- Suite 82: Morning summary for the app ---");
+  const { buildMorningDigest: s82Digest, nextCardPayment: s82Next } = require("../services/notificationService");
+  const s82Gone = await Promise.all(["/api/digest", "/api/cron/digest"].map((p) => s33("GET", p)));
+  assert(s82Gone.every((r) => r.status === 404), `The old ntfy digest addresses are gone (got ${s82Gone.map((r) => r.status)})`);
+
+  const s82Bill = await Transaction.create({
+    title: "Suite82 Bill", amount: 12.5, date: getTorontoOffsetDate(1), type: "EXPENSE", category: "Utilities", isCleared: false,
+  });
+  const s82Live = await s33("GET", "/api/alerts/morning");
+  assert(
+    s82Live.status === 200 && Object.keys(s82Live.body).sort().join() === "date,message,priority,title" &&
+      s82Live.body.date === getTorontoToday() && ["high", "default"].includes(s82Live.body.priority) &&
+      s82Live.body.title === (s82Live.body.priority === "high" ? "Low balance ahead" : "Your morning summary") &&
+      s82Live.body.message.includes("Suite82 Bill: $12.50"),
+    `GET /api/alerts/morning gives the app today's date, a title, the text and a priority (got ${JSON.stringify(s82Live.body)})`
+  );
+  await s82Bill.destroy({ force: true });
+
+  // Cards keep the first due date they were saved with; the summary works out this month's.
+  // A fixed Thursday, so no month close (the 1st) or weekly focus (Sundays) is added.
+  const s82Today = "2026-04-16";
+  const s82Cards = await Promise.all([
+    Account.create({ name: "Suite82 Planned", type: "CREDIT_CARD", initialBalance: 900, dueDate: "2026-01-20", statementDay: 24, plannedPayment: 300 }),
+    Account.create({ name: "Suite82 Statement", type: "CREDIT_CARD", initialBalance: 450, dueDate: "2026-01-20", statementDay: 24 }),
+    Account.create({ name: "Suite82 Simple", type: "CREDIT_CARD", initialBalance: 80, dueDate: "2026-01-21" }),
+    Account.create({ name: "Suite82 Later", type: "CREDIT_CARD", initialBalance: 70, dueDate: "2026-01-22" }),
+    Account.create({ name: "Suite82 Paid Off", type: "CREDIT_CARD", initialBalance: 0, dueDate: "2026-01-20", statementDay: 24 }),
+  ]);
+  const s82Lines = async (todayStr = s82Today) =>
+    ((await s82Digest(null, { todayStr }))?.message || "").split("\n").filter((l) => l.includes("Suite82")).map((l) => l.trim()).sort();
+  const s82Due = await s82Lines();
+  assert(
+    JSON.stringify(s82Due) === JSON.stringify([
+      "• Suite82 Planned: $300.00 planned payment (due Apr 20)",
+      "• Suite82 Simple: $80.00 balance (due Apr 21)",
+      "• Suite82 Statement: $450.00 statement balance (due Apr 20)",
+    ]),
+    `Cards due in the next 5 days show what is left to pay, even when the saved due date is months old (got ${JSON.stringify(s82Due)})`
+  );
+  await Setting.upsert({ key: "NOTIFY_DETAIL", value: "counts" });
+  const s82Counts = await s82Lines();
+  await Setting.destroy({ where: { key: "NOTIFY_DETAIL" } });
+  assert(
+    s82Counts.length === 3 && s82Counts.includes("• Suite82 Planned payment due on Apr 20") && !s82Counts.some((l) => l.includes("$")),
+    `With amounts hidden the cards are listed without them (got ${JSON.stringify(s82Counts)})`
+  );
+  const s82Payment = await Transaction.create({
+    title: "Suite82 payment", amount: 300, date: "2026-04-10", type: "TRANSFER", category: "Credit Card Payment", isCleared: true, toAccountId: s82Cards[0].id,
+  });
+  const s82AfterPaying = await s82Lines();
+  assert(
+    s82AfterPaying.length === 2 && !s82AfterPaying.some((l) => l.includes("Planned")),
+    `Once the planned payment is made the card drops out (got ${JSON.stringify(s82AfterPaying)})`
+  );
+  const s82Dates = await Promise.all(
+    [["2026-01-20", "2026-04-20"], ["2026-01-20", "2026-12-23"], ["2026-01-31", "2026-02-10"], ["2027-03-05", "2026-04-16"]].map(
+      async ([dueDate, today]) => (await s82Next({ dueDate, initialBalance: 10 }, today)).date
+    )
+  );
+  assert(
+    s82Dates.join() === "2026-04-20,2027-01-20,2026-02-28,2027-03-05" && (await s82Next({ dueDate: null, initialBalance: 10 }, s82Today)) === null,
+    `The next due day: today counts, December rolls to January, short months end early, a later first date is kept (got ${s82Dates})`
+  );
+
+  // Cleanup
+  await s82Payment.destroy({ force: true });
+  await Account.destroy({ where: { id: s82Cards.map((c) => c.id) } });
 
   // --- Suite 76: Sign out all devices (token_version in the JWT). Runs last: it signs out the suite's token ---
   console.log("\n--- Suite 76: Sign out all devices: older tokens get 401, a new login works, feed and widget keys keep working ---");
