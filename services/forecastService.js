@@ -550,7 +550,8 @@ const getForecast = async (daysCount = 60, dbTx = null, extraItems = [], options
   //     projected recurring charges), minus the payments counted before it. Paying more than the
   //     statement balance pays down new charges, but nothing beyond what is owed leaves Checking.
   //     A card with a statement day and nothing scheduled by the statement's due date (an overdue
-  //     statement is due today) pays its statement balance on that date.
+  //     statement is due today) pays its statement balance on that date, or with a planned payment
+  //     only what is left of that amount after the payments made since the statement closed.
   const activeCards = await Account.findAll({
     where: { type: "CREDIT_CARD", isActive: { [Op.ne]: false } },
     order: [["createdAt", "ASC"]],
@@ -564,10 +565,10 @@ const getForecast = async (daysCount = 60, dbTx = null, extraItems = [], options
     const payBy = statement?.dueDate ? (statement.dueDate < todayStr ? todayStr : statement.dueDate) : null;
     const scheduledByDue =
       payBy && Object.values(daysMap).some((day) => day.date <= payBy && day.items.some((it) => it.toAccountId === card.id));
-    if (payBy && !scheduledByDue && statement.statementBalance > 0 && daysMap[payBy]) {
+    if (payBy && !scheduledByDue && statement.toPay > 0 && daysMap[payBy]) {
       daysMap[payBy].items.push({
-        title: `Statement balance – ${card.name}`,
-        amount: -statement.statementBalance,
+        title: `${statement.plannedPayment === null ? "Statement balance" : "Planned payment"} – ${card.name}`,
+        amount: -statement.toPay,
         type: "card",
         toAccountId: card.id,
       });
@@ -609,8 +610,10 @@ const getForecast = async (daysCount = 60, dbTx = null, extraItems = [], options
       dueDate: statement.dueDate,
       statementBalance: statement.statementBalance,
       newCharges: statement.newCharges,
+      plannedPayment: statement.plannedPayment,
+      toPay: statement.toPay,
       scheduled,
-      paymentDate: scheduled.length > 0 ? scheduled[0].date : statement.statementBalance > 0 ? payBy : null,
+      paymentDate: scheduled.length > 0 ? scheduled[0].date : statement.toPay > 0 ? payBy : null,
     });
   }
 

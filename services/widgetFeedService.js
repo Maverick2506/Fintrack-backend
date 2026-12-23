@@ -194,11 +194,12 @@ const buildWidgetPayload = (facts, { hideAmounts = false } = {}) => {
 };
 
 // A card's due date as the Credit Cards page shows it: the statement's due date, or the next one
-// once a paid statement's date has passed; the card's own due date when it has no statement day
+// once a paid statement's date has passed (paid in full, or as much as the card's planned payment);
+// the card's own due date when it has no statement day
 const cardDueDate = (card, statement, todayStr) => {
   if (!statement) return card.dueDate || null;
   const pastDue = Boolean(statement.dueDate && statement.dueDate < todayStr);
-  return pastDue && statement.statementBalance <= 0 ? statement.nextDueDate || null : statement.dueDate || null;
+  return pastDue && statement.toPay <= 0 ? statement.nextDueDate || null : statement.dueDate || null;
 };
 
 // A category's budget this month, like GET /api/budgets: rollover adds last month's unspent part

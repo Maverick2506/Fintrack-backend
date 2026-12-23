@@ -80,11 +80,28 @@ const getProjectedCardBalance = async (card, dateStr, dbTx = null, excludeId = n
 };
 
 // The date a payment for this statement is checked against: its due date, today when it is overdue
-// and unpaid, or the next statement's due date once it is paid
+// and something is left to pay, or the next statement's due date once it is paid (in full, or as
+// much as the card's planned payment)
 const getPaymentWindowEnd = (statement, todayStr) => {
   if (!statement.dueDate) return null;
   if (statement.dueDate >= todayStr) return statement.dueDate;
-  return statement.statementBalance > 0 ? todayStr : statement.nextDueDate;
+  return statement.toPay > 0 ? todayStr : statement.nextDueDate;
+};
+
+// Payments made to the card after its statement closed, up to today. Balance corrections (a statement
+// sync) and interest rows are not payments.
+const getPaidSinceStatement = async (cardId, statementDate, todayStr, dbTx = null) => {
+  const sum = await Transaction.sum("amount", {
+    where: {
+      toAccountId: cardId,
+      type: { [Op.in]: ["EXPENSE", "TRANSFER"] },
+      [Op.or]: [{ category: null }, { category: { [Op.notIn]: ["Adjustment", "Interest"] } }],
+      isCleared: true,
+      date: { [Op.gt]: statementDate, [Op.lte]: todayStr },
+    },
+    transaction: dbTx,
+  });
+  return round2(parseFloat(sum) || 0);
 };
 
 /**
@@ -130,6 +147,10 @@ const getScheduledCardPayment = async (card, statement, todayStr, dbTx = null) =
  * - statementBalance: what is still owed on the last statement = balance - newCharges, so payments
  *   made since lower it. Never below 0 or above the balance.
  * - dueDate: from the card's due day (the day of its dueDate), or null when the card has none.
+ * - plannedPayment: what the user plans to pay on each statement, or null for all of it.
+ * - paidSinceStatement: payments made since the statement closed.
+ * - toPay: what is still to be paid on this statement, which Safe to Spend sets aside: the statement
+ *   balance, or with a planned payment what is left of it (never more than the statement balance).
  * Returns null when the card has no statementDay.
  */
 const getCardStatement = async (card, todayStr, dbTx = null) => {
@@ -154,6 +175,14 @@ const getCardStatement = async (card, todayStr, dbTx = null) => {
   const balance = parseFloat(card.initialBalance) || 0;
   const statementBalance = round2(Math.min(Math.max(0, balance), Math.max(0, balance - newCharges)));
 
+  const paidSinceStatement = await getPaidSinceStatement(card.id, statementDate, todayStr, dbTx);
+  const planned = parseFloat(card.plannedPayment) || 0;
+  const plannedPayment = planned > 0 ? round2(planned) : null;
+  const toPay =
+    plannedPayment === null
+      ? statementBalance
+      : round2(Math.min(statementBalance, Math.max(0, plannedPayment - paidSinceStatement)));
+
   const nextStatementDate = getNextStatementDate(statementDate, statementDay);
   const statement = {
     statementDay,
@@ -164,6 +193,9 @@ const getCardStatement = async (card, todayStr, dbTx = null) => {
     nextDueDate: dueDay ? getStatementDueDate(nextStatementDate, dueDay) : null,
     statementBalance,
     newCharges,
+    plannedPayment,
+    paidSinceStatement,
+    toPay,
   };
   statement.scheduledPayment = await getScheduledCardPayment(card, statement, todayStr, dbTx);
   return statement;
