@@ -11420,6 +11420,110 @@ async function runTestSuite() {
   await Transaction.update({ type: "INCOME" }, { where: { id: s80Parked } });
   for (const row of s80Settings) await Setting.upsert(row);
 
+  // --- Suite 81: A card's planned payment (Safe to Spend sets it aside instead of the full statement) ---
+  console.log("\n--- Suite 81: Card planned payment ---");
+  const { getCardStatement: s81Statement, getPaymentWindowEnd: s81WindowEnd } = require("../services/statementService");
+  const { getForecast: s81GetForecast } = require("../services/forecastService");
+  const s81Bad = await Promise.all(
+    [0, -5, "abc"].map((plannedPayment) => s33("POST", "/api/credit-cards", { name: "Suite81 Bad", creditLimit: 1000, plannedPayment }))
+  );
+  assert(s81Bad.every((r) => r.status === 400), `A planned payment must be an amount above 0 (got ${s81Bad.map((r) => r.status)})`);
+  const s81Created = await s33("POST", "/api/credit-cards", {
+    name: "Suite81 Visa", creditLimit: 5000, currentBalance: 0, dueDate: "2026-01-20", statementDay: 24, plannedPayment: 300,
+  });
+  const s81Card = await Account.findByPk(s81Created.body.id);
+  const s81Listed = (await s33("GET", "/api/credit-cards")).body.find((c) => c.id === s81Card.id);
+  assert(
+    s81Created.status === 201 && parseFloat(s81Card.plannedPayment) === 300 && parseFloat(s81Listed.plannedPayment) === 300 &&
+      s81Listed.statement?.plannedPayment === 300 && s81Listed.statement.toPay === 0,
+    `A card saves its planned payment; with nothing owing there is nothing to pay (got ${JSON.stringify(s81Listed?.statement)})`
+  );
+  const s81Rename = await s33("PUT", `/api/credit-cards/${s81Card.id}`, { creditLimit: 6000 });
+  const s81Cleared = await s33("PUT", `/api/credit-cards/${s81Card.id}`, { plannedPayment: "" });
+  assert(
+    parseFloat(s81Rename.body.plannedPayment) === 300 && s81Cleared.status === 200 && s81Cleared.body.plannedPayment === null,
+    "Editing another field keeps the planned payment; an empty one clears it"
+  );
+
+  // A fixed "today" of Mar 23, 2026: the last statement closed Feb 24 and was due Mar 20 (overdue).
+  // Balance $1,700 with $500 of new charges: statement balance $1,200. Checking is raised so $0 never hides a change.
+  const s81Today = "2026-03-23"; // fixed: every statement and forecast call below passes a fixed date
+  await s81Card.reload();
+  await s81Card.update({ initialBalance: 1700 });
+  const s81Checking = await Account.findOne({ where: { type: "CHECKING", name: "Primary Checking" } });
+  const s81CheckingBefore = s81Checking.initialBalance;
+  await s81Checking.update({ initialBalance: 100000 });
+  const s81Row = (title, amount, date, extra = {}) =>
+    Transaction.create({
+      title: `Suite81 ${title}`, amount, date, type: "TRANSFER", category: "Credit Card Payment", isCleared: true,
+      balanceApplied: true, fromAccountId: s81Checking.id, toAccountId: s81Card.id, ...extra,
+    });
+  await s81Row("new charges", 500, "2026-03-01", { type: "EXPENSE", category: "Shopping", fromAccountId: s81Card.id, toAccountId: null });
+  const s81Run = async (todayStr = s81Today) => {
+    await s81Card.reload();
+    const statement = await s81Statement(s81Card, todayStr);
+    const forecast = await s81GetForecast(60, null, [], { todayStr });
+    const items = forecast.days.flatMap((d) => d.items.filter((it) => it.title.includes("Suite81")).map((it) => `${d.date} ${it.title} ${it.amount}`));
+    return { statement, safe: forecast.safeToSpend, items: items.join("; "), card: forecast.cardPayments.find((c) => c.id === s81Card.id) };
+  };
+
+  const s81Full = await s81Run();
+  assert(
+    s81Full.statement.toPay === 1200 && s81Full.statement.plannedPayment === null &&
+      s81Full.items === "2026-03-23 Statement balance – Suite81 Visa -1200",
+    `Without a planned payment the whole overdue statement is set aside today, as before (got ${s81Full.items})`
+  );
+  await s81Card.update({ plannedPayment: 300 });
+  const s81Planned = await s81Run();
+  assert(
+    s81Planned.items === "2026-03-23 Planned payment – Suite81 Visa -300" && s81Planned.statement.statementBalance === 1200 &&
+      Math.abs(s81Planned.safe - s81Full.safe - 900) < 0.005 && s81Planned.card.toPay === 300 && s81Planned.card.plannedPayment === 300,
+    `With $300 planned, Safe to Spend sets aside $300 instead of $1,200 (got ${s81Planned.items}; ${s81Full.safe} -> ${s81Planned.safe})`
+  );
+
+  // Only payments made after the statement closed count toward the plan
+  await s81Row("payment on the closing day", 50, "2026-02-24");
+  await s81Row("statement sync", 40, "2026-03-05", { category: "Adjustment", fromAccountId: null });
+  await s81Row("payment", 100, "2026-03-10");
+  const s81Part = await s81Run();
+  assert(
+    s81Part.statement.paidSinceStatement === 100 && s81Part.statement.toPay === 200 &&
+      s81Part.items === "2026-03-23 Planned payment – Suite81 Visa -200",
+    `A $100 payment leaves $200 of the plan; a payment on the closing day and a balance sync don't count (got ${JSON.stringify(s81Part.statement)})`
+  );
+  await s81Row("second payment", 250, "2026-03-23");
+  const s81Done = await s81Run();
+  assert(
+    s81Done.statement.toPay === 0 && s81Done.items === "" && Math.abs(s81Done.safe - s81Full.safe - (1200 - 400)) < 0.005 &&
+      s81Done.card.paymentDate === null && s81WindowEnd(s81Done.statement, s81Today) === "2026-04-20",
+    `Once the plan is paid the rest of the statement no longer lowers Safe to Spend: $1,200 freed, less the $400 already paid from Checking (got ${s81Done.items || "no card payment"}; ${s81Done.safe})`
+  );
+
+  // The next statement (closes Mar 24, due Apr 20) starts the plan again
+  const s81Next = await s81Run("2026-03-24");
+  assert(
+    s81Next.statement.paidSinceStatement === 0 && s81Next.statement.toPay === 300 &&
+      s81Next.items === "2026-04-20 Planned payment – Suite81 Visa -300",
+    `A new statement sets the planned payment aside again, on its due date (got ${s81Next.items})`
+  );
+  await s81Card.update({ initialBalance: 120 });
+  const s81Small = await s81Run("2026-03-24");
+  assert(s81Small.statement.toPay === 120, `Never more than the statement balance (got ${s81Small.statement.toPay})`);
+
+  // A payment scheduled by the due date is what the forecast uses, with or without a plan
+  await s81Card.update({ initialBalance: 1700 });
+  await s81Row("scheduled", 450, "2026-04-10", { isCleared: false, balanceApplied: false });
+  const s81Scheduled = await s81Run("2026-03-24");
+  assert(
+    s81Scheduled.items === "2026-04-10 Suite81 scheduled -450",
+    `A scheduled payment replaces the planned one (got ${s81Scheduled.items})`
+  );
+
+  // Cleanup
+  await Transaction.destroy({ where: { title: { [Op.like]: "Suite81 %" } }, force: true });
+  await Account.destroy({ where: { id: s81Card.id } });
+  await s81Checking.update({ initialBalance: s81CheckingBefore });
+
   // --- Suite 76: Sign out all devices (token_version in the JWT). Runs last: it signs out the suite's token ---
   console.log("\n--- Suite 76: Sign out all devices: older tokens get 401, a new login works, feed and widget keys keep working ---");
   const s76Jwt = require("jsonwebtoken");

@@ -63,6 +63,17 @@ const optionalStatementDay = z.preprocess(
   z.coerce.number().int().min(1, "Statement day is 1-31").max(31, "Statement day is 1-31").nullable().optional()
 );
 
+// Card planned payment: an amount above 0, or empty/null for the full statement
+const optionalPlannedPayment = z.preprocess(
+  (v) => (v === "" ? null : v),
+  z.coerce
+    .number()
+    .min(0.01, "Planned payment must be greater than 0")
+    .max(99999999, "Planned payment is too large")
+    .nullable()
+    .optional()
+);
+
 // A goal's linked bill: a series id, or empty/null to unlink
 const optionalSeriesId = z.preprocess(
   (v) => (v === "" ? null : v),
@@ -245,6 +256,7 @@ const schemas = {
     initialBalance: z.coerce.number().optional(),
     dueDate: optionalDate,
     statementDay: optionalStatementDay,
+    plannedPayment: optionalPlannedPayment,
   }),
 
   // POST /credit-cards/:id/scheduled-payment: "Pay statement balance" / "Pay full balance"
@@ -260,6 +272,7 @@ const schemas = {
     initialBalance: z.coerce.number().optional(),
     dueDate: optionalDate,
     statementDay: optionalStatementDay,
+    plannedPayment: optionalPlannedPayment,
   }),
 
   createDebt: z.object({

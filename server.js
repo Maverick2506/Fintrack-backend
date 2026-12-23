@@ -323,6 +323,13 @@ async function initialize() {
             allowNull: true,
           });
         }
+        // Card planned payment per statement
+        if (!accountTableDesc.plannedPayment) {
+          await queryInterface.addColumn("Accounts", "plannedPayment", {
+            type: DataTypes.DECIMAL(10, 2),
+            allowNull: true,
+          });
+        }
         // Sinking funds: a goal's linked bill
         if (!accountTableDesc.linkedRecurringGroupId) {
           await queryInterface.addColumn("Accounts", "linkedRecurringGroupId", {

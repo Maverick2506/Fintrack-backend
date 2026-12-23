@@ -49,6 +49,12 @@ const Account = sequelize.define(
       type: DataTypes.INTEGER,
       allowNull: true,
     },
+    // Credit cards: what the user plans to pay on each statement. Safe to Spend sets this aside instead
+    // of the full statement balance. null: the full statement.
+    plannedPayment: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: true,
+    },
     // Savings goals: the bill (recurringGroupId of an expense series) this goal saves up for
     linkedRecurringGroupId: {
       type: DataTypes.UUID,

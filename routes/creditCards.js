@@ -37,7 +37,7 @@ router.get(
       cards.map(async (c) => ({
         ...c.toJSON(),
         currentBalance: c.initialBalance,
-        // { statementDate, dueDate, statementBalance, newCharges, ... } when a statement day is set
+        // { statementDate, dueDate, statementBalance, newCharges, toPay, ... } when a statement day is set
         statement: await getCardStatement(c, todayStr),
         // Bills on this card that savings goals save for, which the next payment pays from them
         // ("Use $X from <fund>" in the Pay dialog)
@@ -52,7 +52,7 @@ router.post(
   "/credit-cards",
   validateBody(schemas.createCreditCard),
   asyncHandler(async (req, res) => {
-    const { name, creditLimit, currentBalance, initialBalance, dueDate, statementDay } =
+    const { name, creditLimit, currentBalance, initialBalance, dueDate, statementDay, plannedPayment } =
       req.body;
 
     const newCard = await Account.create({
@@ -62,6 +62,7 @@ router.post(
       creditLimit: parseFloat(creditLimit),
       dueDate: dueDate || null,
       statementDay: statementDay ?? null,
+      plannedPayment: plannedPayment ?? null,
       isActive: true,
     });
 
@@ -191,10 +192,11 @@ router.put(
   asyncHandler(async (req, res) => {
     const card = await Account.findByPk(req.params.id);
     if (card && card.type === "CREDIT_CARD") {
-      const { name, creditLimit, currentBalance, initialBalance, dueDate, statementDay } =
+      const { name, creditLimit, currentBalance, initialBalance, dueDate, statementDay, plannedPayment } =
         req.body;
       await card.update({
         statementDay: statementDay !== undefined ? statementDay : card.statementDay,
+        plannedPayment: plannedPayment !== undefined ? plannedPayment : card.plannedPayment,
         name: name !== undefined ? name : card.name,
         creditLimit:
           creditLimit !== undefined
